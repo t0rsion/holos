@@ -275,3 +275,139 @@ fn circular_help_describes_the_mod_two_continuation_limit() {
     assert!(help.contains("modulus 2"), "{help}");
     assert!(help.contains("without --continue-to"), "{help}");
 }
+
+#[test]
+fn circular_cli_accepts_ripser_terms_and_writes_a_checked_artifact() {
+    let graph = TempFile::new(
+        "circular.spr",
+        "0 1 1\n1 2 1\n2 3 1\n3 4 1\n4 5 1\n5 6 1\n6 7 1\n0 7 1\n",
+    );
+    let cocycle = TempFile::new("circular.cocycle", "0 1 1\n");
+    let artifact = TempFile::new("circular.hcc", "");
+    let phases = TempFile::new("circular.phase", "");
+    let out = run(&[
+        "circular",
+        graph.path().to_str().unwrap(),
+        cocycle.path().to_str().unwrap(),
+        artifact.path().to_str().unwrap(),
+        "--at",
+        "1",
+        "--format",
+        "sparse",
+        "--phases",
+        phases.path().to_str().unwrap(),
+    ]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let bytes = std::fs::read(artifact.path()).unwrap();
+    assert!(is_circular_coordinate(&bytes));
+    let checked = verify_circular_coordinate(&bytes, CircularProofLimits::default()).unwrap();
+    assert_eq!(checked.coordinates, 1);
+    assert_eq!(
+        std::fs::read_to_string(phases.path())
+            .unwrap()
+            .lines()
+            .count(),
+        8
+    );
+}
+
+#[test]
+fn circular_cli_consumes_a_graph_bound_persistent_class() {
+    let graph = TempFile::new(
+        "circular_class.spr",
+        "0 1 1\n1 2 1\n2 3 1\n3 4 1\n4 5 1\n5 6 1\n6 7 1\n0 7 1\n",
+    );
+    let classes = TempFile::new("circular_classes.json", "");
+    let artifact = TempFile::new("circular_class.hcc", "");
+    let phases = TempFile::new("circular_class.phase", "");
+    let computed = run(&[
+        graph.path().to_str().unwrap(),
+        "--format",
+        "sparse",
+        "--dim",
+        "1",
+        "--modulus",
+        "47",
+        "--representatives",
+        classes.path().to_str().unwrap(),
+    ]);
+    assert!(computed.status.success(), "stderr: {}", stderr(&computed));
+
+    let circular = run(&[
+        "circular",
+        graph.path().to_str().unwrap(),
+        classes.path().to_str().unwrap(),
+        artifact.path().to_str().unwrap(),
+        "--class",
+        "0",
+        "0",
+        "--format",
+        "sparse",
+        "--phases",
+        phases.path().to_str().unwrap(),
+    ]);
+    assert!(circular.status.success(), "stderr: {}", stderr(&circular));
+    let bytes = std::fs::read(artifact.path()).unwrap();
+    assert!(is_circular_coordinate(&bytes));
+    verify_circular_coordinate(&bytes, CircularProofLimits::default()).unwrap();
+
+    let changed = TempFile::new(
+        "circular_class_changed.spr",
+        "0 1 0.5\n1 2 1\n2 3 1\n3 4 1\n4 5 1\n5 6 1\n6 7 1\n0 7 1\n",
+    );
+    let rejected = run(&[
+        "circular",
+        changed.path().to_str().unwrap(),
+        classes.path().to_str().unwrap(),
+        artifact.path().to_str().unwrap(),
+        "--class",
+        "0",
+        "0",
+        "--format",
+        "sparse",
+    ]);
+    assert!(!rejected.status.success());
+    assert!(
+        stderr(&rejected).contains("different active graph"),
+        "{}",
+        stderr(&rejected)
+    );
+}
+
+#[test]
+fn class_json_preserves_birth_bits_for_graph_validation() {
+    // Parsing this birth as 0.9494583880337496 changes the source digest.
+    let graph = TempFile::new(
+        "precise.spr",
+        "0 1 0.1\n1 2 0.2\n2 3 0.3\n0 3 0.9494583880337495\n0 2 1.2\n1 3 1.5\n",
+    );
+    let classes = TempFile::new("precise.json", "");
+    let artifact = TempFile::new("precise.hcc", "");
+    let computed = run(&[
+        graph.arg(),
+        "--format",
+        "sparse",
+        "--modulus",
+        "5",
+        "--representatives",
+        classes.arg(),
+    ]);
+    assert!(computed.status.success(), "{}", stderr(&computed));
+    let output = run(&[
+        "circular",
+        graph.arg(),
+        classes.arg(),
+        artifact.arg(),
+        "--class",
+        "0",
+        "0",
+        "--format",
+        "sparse",
+    ]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    verify_circular_coordinate(
+        &std::fs::read(artifact.path()).unwrap(),
+        CircularProofLimits::default(),
+    )
+    .unwrap();
+}

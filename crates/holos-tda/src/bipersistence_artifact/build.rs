@@ -1,6 +1,7 @@
 use crate::{
     BipersistenceModule, BipersistenceRectangle, BipersistenceRegion, CircularCoordinateArtifact,
-    CircularCoordinateFamilyStatus, CircularCoordinateParams, CohomologyClassAtlas, Error, Result,
+    CircularCoordinateFamily, CircularCoordinateFamilyStatus, CircularCoordinateParams,
+    CohomologyClassAtlas, Error, Result,
 };
 
 use super::model::{ArtifactCircularEntry, ArtifactCircularFamily, ArtifactCircularStatus};
@@ -136,14 +137,14 @@ impl BipersistenceArtifact {
             "bipersistence class-atlas",
         )?;
         match position {
-            Ok(position) => self.class_atlases[position] = atlas.clone(),
-            Err(position) => self.class_atlases.insert(position, atlas.clone()),
+            Ok(position) => self.class_atlases[position] = rebuilt,
+            Err(position) => self.class_atlases.insert(position, rebuilt),
         }
         self.digest = self.compute_digest()?;
         Ok(())
     }
 
-    /// Add or replace checked circular coordinates for one stored class atlas.
+    /// Record and return the circular coordinate family for a stored class atlas.
     ///
     /// A successful unique extension carries one nested `HOLOSCC` proof.
     /// Ambiguous and absent extensions are not attempted. A failed unique
@@ -154,14 +155,14 @@ impl BipersistenceArtifact {
         atlas: &CohomologyClassAtlas,
         params: CircularCoordinateParams,
         limits: BipersistenceArtifactLimits,
-    ) -> Result<()> {
+    ) -> Result<CircularCoordinateFamily> {
         self.require_module(module)?;
         if !self.class_atlases.iter().any(|stored| stored == atlas) {
             return Err(Error::InvalidInput(
                 "record the class atlas before its circular family".into(),
             ));
         }
-        let claim = circular_family_claim(module, atlas, params, limits)?;
+        let (claim, family) = circular_family_claim(module, atlas, params, limits)?;
         let position = self.circular_families.binary_search_by(|item| {
             (item.base_grade, &item.base_class).cmp(&(claim.base_grade, &claim.base_class))
         });
@@ -176,7 +177,7 @@ impl BipersistenceArtifact {
             Err(position) => self.circular_families.insert(position, claim),
         }
         self.digest = self.compute_digest()?;
-        Ok(())
+        Ok(family)
     }
 }
 
@@ -194,14 +195,14 @@ pub(super) fn circular_family_claim(
     atlas: &CohomologyClassAtlas,
     params: CircularCoordinateParams,
     limits: BipersistenceArtifactLimits,
-) -> Result<ArtifactCircularFamily> {
+) -> Result<(ArtifactCircularFamily, CircularCoordinateFamily)> {
     validate_circular_iteration_limit(params.max_iterations, limits)?;
     let family = module.circular_coordinate_family(atlas, params)?;
     let entries = family
         .entries
-        .into_iter()
+        .iter()
         .map(|entry| {
-            let status = match entry.status {
+            let status = match &entry.status {
                 CircularCoordinateFamilyStatus::NotAttempted => {
                     ArtifactCircularStatus::NotAttempted
                 }
@@ -210,7 +211,7 @@ pub(super) fn circular_family_claim(
                 CircularCoordinateFamilyStatus::Success(coordinate) => {
                     let coordinate = CircularCoordinateArtifact::from_coordinate(
                         module.h1_graph(entry.grade)?,
-                        &coordinate,
+                        coordinate,
                     )?
                     .encode()
                     .map_err(|error| Error::InvalidInput(error.to_string()))?;
@@ -230,13 +231,14 @@ pub(super) fn circular_family_claim(
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    Ok(ArtifactCircularFamily {
+    let claim = ArtifactCircularFamily {
         base_grade: atlas.base_grade,
         base_class: atlas.base_class.clone(),
         tolerance_bits: params.tolerance.to_bits(),
         max_iterations: params.max_iterations,
         entries,
-    })
+    };
+    Ok((claim, family))
 }
 
 pub(super) fn validate_circular_iteration_limit(

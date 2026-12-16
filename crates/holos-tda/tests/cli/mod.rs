@@ -1,21 +1,10 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use holos_tda::collapse::{
-    CollapsePortfolioArtifact, CollapsePortfolioDecodeLimits, CollapsePortfolioLimits,
-};
-use holos_tda::{
-    CertificateLimits, DistributedInterfaceManifest, DurableInterfaceStore,
-    RelativeInterfaceCertificate, RipsParams, SparseDistanceMatrix,
-};
 use holos_tda_check::{
-    BipersistenceProofLimits, CircularProofLimits, IndexProofState, ProofLimits, is_bipersistence,
-    is_circular_coordinate, is_cohomology_intervention, is_coverage, is_geometry_bound_coverage,
-    is_kinetic_zigzag, is_persistent_class, is_persistent_coordinate, is_relative_interface,
-    is_synthesis, verify_bipersistence, verify_circular_coordinate, verify_cohomology_intervention,
-    verify_coverage, verify_distributed_interface, verify_geometry_bound_coverage,
-    verify_kinetic_zigzag, verify_persistent_class, verify_persistent_coordinate,
-    verify_relative_interface, verify_synthesis,
+    BipersistenceProofLimits, CircularProofLimits, ProofLimits, is_bipersistence,
+    is_circular_coordinate, is_persistent_class, is_persistent_coordinate, verify_bipersistence,
+    verify_circular_coordinate, verify_persistent_class, verify_persistent_coordinate,
 };
 
 const BIN: &str = env!("CARGO_BIN_EXE_holos");
@@ -28,6 +17,10 @@ impl TempFile {
             std::env::temp_dir().join(format!("holos_cli_test_{}_{name}", std::process::id()));
         std::fs::write(&path, contents).unwrap();
         TempFile(path)
+    }
+
+    fn arg(&self) -> &str {
+        self.path().to_str().unwrap()
     }
 
     fn path(&self) -> &Path {
@@ -107,13 +100,14 @@ fn octahedral_sphere_file(name: &str) -> TempFile {
     TempFile::new(name, &text)
 }
 
-mod artifacts;
 mod basic;
+mod bipersistence;
 mod circular;
 mod cohomology;
 mod collapse;
-mod coverage;
+mod cycles;
 mod engine;
 mod errors;
-mod index;
+mod explicit;
+mod outputs;
 mod persistent;

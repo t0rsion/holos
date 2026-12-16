@@ -9,17 +9,17 @@
 mod build;
 mod cycles;
 mod model;
-mod reduction;
-mod region;
+pub(crate) mod reduction;
+mod stream;
 mod verify;
-mod wire;
 
 #[cfg(test)]
 mod tests;
 
+pub(crate) use cycles::build_cycle_witness;
+#[cfg(test)]
+pub(crate) use cycles::cycle_witness_from_certificate;
 pub use model::{
-    CertificateError, CertificateLimits, CertificateTerm, CertifiedReductionRegion,
-    CertifiedRegionEvaluation, ChangeColumn, FiltrationSimplex, ReductionCertificate,
-    ReductionGuard, ReductionGuardKind, ReductionRepair, ReductionRepairMode, ReductionRepairWork,
-    RegionViolation, RegionViolationKind,
+    CertificateError, CertificateLimits, CertificateTerm, ChangeColumn, ReductionCertificate,
 };
+pub(crate) use verify::ProductScratch;

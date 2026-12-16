@@ -8,30 +8,30 @@ use super::model::IntegralCocycleTerm;
 
 const INTEGRAL_COEFFICIENT_LIMIT: i64 = 1i64 << 31;
 
-pub(super) fn centered_integral_lift(
-    graph: &SparseDistanceMatrix,
-    cocycle: &Cocycle,
-) -> Result<(u32, Vec<IntegralCocycleTerm>)> {
+/// Find the first closed centered lift of a checked odd-prime cocycle.
+pub(super) fn centered_integral_lift(cocycle: &Cocycle) -> Result<(u32, Vec<IntegralCocycleTerm>)> {
     let modulus = u64::from(cocycle.modulus);
-    for multiplier in 1..modulus {
-        let terms = cocycle
-            .terms
-            .iter()
-            .filter_map(|term| {
-                let residue = u64::from(term.coefficient) * multiplier % modulus;
-                let centered = if residue > modulus / 2 {
-                    residue as i64 - modulus as i64
-                } else {
-                    residue as i64
-                };
-                (centered != 0).then_some(IntegralCocycleTerm {
+    let mut support = BTreeMap::<usize, Vec<(usize, u32)>>::new();
+    for term in &cocycle.terms {
+        support
+            .entry(term.u)
+            .or_default()
+            .push((term.v, term.coefficient));
+    }
+    // In a closed cocycle a triangle has zero, two, or three supported edges.
+    // Centering at an odd prime preserves cancellation on the two-edge case.
+    // Opposite multipliers give opposite lifts, so the smaller one wins.
+    for multiplier in 1..=modulus / 2 {
+        if supported_triangles_close(&support, multiplier, modulus) {
+            let terms = cocycle
+                .terms
+                .iter()
+                .map(|term| IntegralCocycleTerm {
                     u: term.u,
                     v: term.v,
-                    coefficient: centered,
+                    coefficient: centered_coefficient(term.coefficient, multiplier, modulus),
                 })
-            })
-            .collect::<Vec<_>>();
-        if check_integral_lift(graph, cocycle, multiplier as u32, &terms).is_ok() {
+                .collect();
             return Ok((multiplier as u32, terms));
         }
     }
@@ -40,12 +40,43 @@ pub(super) fn centered_integral_lift(
     ))
 }
 
+fn centered_coefficient(coefficient: u32, multiplier: u64, modulus: u64) -> i64 {
+    let residue = u64::from(coefficient) * multiplier % modulus;
+    if residue > modulus / 2 {
+        residue as i64 - modulus as i64
+    } else {
+        residue as i64
+    }
+}
+
+fn supported_triangles_close(
+    support: &BTreeMap<usize, Vec<(usize, u32)>>,
+    multiplier: u64,
+    modulus: u64,
+) -> bool {
+    let center = |value| centered_coefficient(value, multiplier, modulus);
+    support.values().all(|neighbors| {
+        neighbors.iter().enumerate().all(|(index, &(v, uv))| {
+            support.get(&v).is_none_or(|other| {
+                let uv = center(uv);
+                crate::distances::intersect_by_key(&neighbors[index + 1..], other, |&(w, _)| w)
+                    .all(|(&(_, uw), &(_, vw))| uv + center(vw) == center(uw))
+            })
+        })
+    })
+}
+
+pub(super) struct CheckedLift {
+    pub(super) active: Vec<(usize, usize)>,
+    pub(super) coefficients: BTreeMap<(usize, usize), i64>,
+}
+
 pub(super) fn check_integral_lift(
     graph: &SparseDistanceMatrix,
     cocycle: &Cocycle,
     field_multiplier: u32,
     terms: &[IntegralCocycleTerm],
-) -> Result<()> {
+) -> Result<CheckedLift> {
     if field_multiplier == 0 || field_multiplier >= cocycle.modulus {
         return Err(Error::InvalidInput(
             "circular field multiplier must be nonzero and below the modulus".into(),
@@ -60,48 +91,41 @@ pub(super) fn check_integral_lift(
             "integral cocycle terms are empty or not canonical".into(),
         ));
     }
-    let active = active_edges(graph, cocycle.scale);
-    let active_set = active
-        .iter()
-        .copied()
-        .collect::<std::collections::BTreeSet<_>>();
     if terms.iter().any(|term| {
         term.u >= term.v
             || term.v >= graph.len()
             || term.coefficient == 0
             || term.coefficient.unsigned_abs() > INTEGRAL_COEFFICIENT_LIMIT as u64
-            || !active_set.contains(&(term.u, term.v))
+            || graph.get(term.u, term.v) > cocycle.scale
     }) {
         return Err(Error::InvalidInput(
             "integral cocycle has an invalid active-edge term".into(),
         ));
     }
-    let integral = terms
+    let active = active_edges(graph, cocycle.scale);
+    let coefficients = terms
         .iter()
         .map(|term| ((term.u, term.v), term.coefficient))
         .collect::<BTreeMap<_, _>>();
-    check_integer_triangle_closure(graph.len(), &active, &integral)?;
+    check_integer_triangle_closure(graph.len(), &active, &coefficients)?;
     let modulus = i64::from(cocycle.modulus);
-    let source = cocycle
-        .terms
-        .iter()
-        .map(|term| ((term.u, term.v), i64::from(term.coefficient)))
-        .collect::<BTreeMap<_, _>>();
-    for &(u, v) in &active {
-        let actual = integral
-            .get(&(u, v))
-            .copied()
-            .unwrap_or(0)
-            .rem_euclid(modulus);
-        let expected = (source.get(&(u, v)).copied().unwrap_or(0) * i64::from(field_multiplier))
-            .rem_euclid(modulus);
-        if actual != expected {
-            return Err(Error::InvalidInput(
-                "integral cocycle does not reduce to the multiplied field cocycle".into(),
-            ));
-        }
+    let actual = terms.iter().filter_map(|term| {
+        let value = term.coefficient.rem_euclid(modulus);
+        (value != 0).then_some((term.u, term.v, value))
+    });
+    let expected = cocycle.terms.iter().map(|term| {
+        let value = i64::from(term.coefficient) * i64::from(field_multiplier) % modulus;
+        (term.u, term.v, value)
+    });
+    if actual.ne(expected) {
+        return Err(Error::InvalidInput(
+            "integral cocycle does not reduce to the multiplied field cocycle".into(),
+        ));
     }
-    Ok(())
+    Ok(CheckedLift {
+        active,
+        coefficients,
+    })
 }
 
 pub(super) fn infer_field_multiplier(
@@ -130,7 +154,7 @@ pub(super) fn infer_field_multiplier(
     )
 }
 
-pub(super) fn active_edges(graph: &SparseDistanceMatrix, scale: f64) -> Vec<(usize, usize)> {
+pub(crate) fn active_edges(graph: &SparseDistanceMatrix, scale: f64) -> Vec<(usize, usize)> {
     graph
         .edges()
         .filter(|&(_, _, value)| value <= scale)

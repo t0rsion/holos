@@ -1,5 +1,6 @@
 use super::model::{DenseStorage, RipsParams};
 use crate::DistanceMatrix;
+pub(super) use crate::distances::pair_count;
 
 /// Smallest point count [`Engine::Auto`] routes. The conversion costs one
 /// pass over the matrix, and a short reduction cannot earn that back.
@@ -62,12 +63,6 @@ pub(super) const CONVERSION_BYTES_PER_POINT: u128 = 24;
 /// matrix is a few kilobytes, too little for any useful graph, so the
 /// budget never falls below this.
 pub(super) const MIN_CONVERSION_BYTES: u128 = 32 * 1024 * 1024;
-
-/// The pairs of `n` points, `C(n, 2)`, wide enough not to overflow.
-pub(super) fn pair_count(n: usize) -> u128 {
-    let n = n as u128;
-    n * n.saturating_sub(1) / 2
-}
 
 /// True when the conversion peak fits the budget: [`MIN_CONVERSION_BYTES`],
 /// or the bytes of the compact matrix (8 per pair), whichever is larger.

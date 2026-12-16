@@ -2,9 +2,14 @@
 
 from . import _core
 from ._coerce import (
-    _float_values,
+    _condensed,
+    _cutoff,
+    _integer,
+    _n_jobs,
+    _persistent_class_input,
     _points,
-    _square_rows,
+    _real,
+    _square,
     _triplets,
 )
 from .circular import _integral_lift
@@ -38,14 +43,26 @@ def _witness_chain(raw):
 
 
 def _persistent_result(raw):
-    artifact, persistent_class, critical_pair, cycle, bounding_chain = raw
-    return {
+    (
+        artifact,
+        threshold,
+        persistent_class,
+        critical_pair,
+        cycle,
+        bounding_chain,
+        coordinate,
+    ) = raw
+    result = {
         "artifact": bytes(artifact),
+        "threshold": threshold,
         "class": _class_record(persistent_class),
         "critical_pair": _critical_pair(critical_pair),
         "cycle": _witness_cycle(cycle),
         "bounding_chain": _witness_chain(bounding_chain),
     }
+    if coordinate is not None:
+        result["coordinate"] = _selected_coordinate_record(coordinate)
+    return result
 
 
 def _selected_coordinate_record(raw):
@@ -75,10 +92,61 @@ def _selected_coordinate_record(raw):
     }
 
 
-def _persistent_coordinate_result(raw):
-    result = _persistent_result(raw[:5])
-    result["coordinate"] = _selected_coordinate_record(raw[5])
-    return result
+def _selection(modulus, space_index, basis_index, persistent_class):
+    space_index = _integer(space_index, "space_index")
+    basis_index = _integer(basis_index, "basis_index")
+    if persistent_class is not None:
+        if space_index or basis_index:
+            raise ValueError(
+                "persistent_class requires space_index and basis_index to be zero"
+            )
+        persistent_class = _persistent_class_input(persistent_class)
+    return {
+        "modulus": None if modulus is None else _integer(modulus, "modulus"),
+        "space_index": space_index,
+        "basis_index": basis_index,
+        "persistent_class": persistent_class,
+    }
+
+
+def _class_artifact(
+    source, max_dim, threshold, modulus, space_index, basis_index,
+    persistent_class, threads=1,
+):
+    raw = _core.persistent_class_artifact(
+        *source,
+        _integer(max_dim, "max_dim"),
+        _cutoff(threshold),
+        threads=threads,
+        **_selection(modulus, space_index, basis_index, persistent_class),
+    )
+    return _persistent_result(raw)
+
+
+def _coordinate_artifact(
+    source,
+    max_dim,
+    threshold,
+    modulus,
+    tolerance,
+    max_iterations,
+    space_index,
+    basis_index,
+    integral_lift,
+    persistent_class,
+    threads=1,
+):
+    raw = _core.persistent_coordinate_artifact(
+        *source,
+        _integer(max_dim, "max_dim"),
+        _cutoff(threshold),
+        tolerance=_real(tolerance, "tolerance"),
+        max_iterations=_integer(max_iterations, "max_iterations"),
+        threads=threads,
+        integral_lift=_integral_lift(integral_lift),
+        **_selection(modulus, space_index, basis_index, persistent_class),
+    )
+    return _persistent_result(raw)
 
 
 def persistent_class_sparse(
@@ -86,91 +154,103 @@ def persistent_class_sparse(
     triplets,
     max_dim=1,
     threshold=None,
-    modulus=2,
-    threads=1,
+    modulus=None,
+    n_jobs=1,
     space_index=0,
     basis_index=0,
+    *,
+    persistent_class=None,
 ):
     """Build a source-bound persistent H1 class artifact on sparse input.
 
-    ``space_index`` selects the interval-ordered persistent class space and
-    ``basis_index`` selects its canonical basis vector. The result includes
-    the artifact bytes and the selected class witnesses.
+    ``space_index`` selects a class space in interval order. ``basis_index``
+    selects a vector in its canonical basis. Indexed selection defaults to
+    modulus 2.
+
+    With a ``persistent_class`` record from ``rips_sparse_classes``, use the
+    same threshold and leave both indices at zero. The record supplies the
+    modulus. An explicit modulus must match it.
     """
-    raw = _core.persistent_class_sparse(
-        int(n),
-        _triplets(triplets),
-        int(max_dim),
-        threshold,
-        int(modulus),
-        int(threads),
-        int(space_index),
-        int(basis_index),
+    threads = _n_jobs(n_jobs)
+    buf, count = _triplets(triplets)
+    return _class_artifact(
+        ("sparse", buf, _integer(n, "n"), count),
+        max_dim, threshold, modulus, space_index, basis_index,
+        persistent_class, threads=threads,
     )
-    return _persistent_result(raw)
 
 
 def persistent_class_condensed(
     data,
     max_dim=1,
     threshold=None,
-    modulus=2,
+    modulus=None,
     space_index=0,
     basis_index=0,
+    *,
+    persistent_class=None,
 ):
-    """Build a source-bound persistent class artifact from ``pdist`` data."""
-    raw = _core.persistent_class_condensed(
-        _float_values(data),
-        int(max_dim),
-        threshold,
-        int(modulus),
-        int(space_index),
-        int(basis_index),
+    """Build a source-bound persistent class artifact from ``pdist`` data.
+
+    With a ``persistent_class`` record from ``rips_condensed_classes``, use the
+    same threshold and leave both indices at zero. The modulus defaults to
+    the record's modulus or 2 for indexed selection.
+    """
+    buf, count = _condensed(data)
+    return _class_artifact(
+        ("condensed", buf, 0, count),
+        max_dim, threshold, modulus, space_index, basis_index, persistent_class,
     )
-    return _persistent_result(raw)
 
 
 def persistent_class_points(
     points,
     max_dim=1,
     threshold=None,
-    modulus=2,
-    threads=1,
+    modulus=None,
+    n_jobs=1,
     space_index=0,
     basis_index=0,
+    *,
+    persistent_class=None,
 ):
-    """Build an artifact from all finite pairwise Euclidean distances."""
-    raw = _core.persistent_class_points(
-        _points(points),
-        int(max_dim),
-        threshold,
-        int(modulus),
-        int(threads),
-        int(space_index),
-        int(basis_index),
+    """Build an artifact from all finite pairwise Euclidean distances.
+
+    With a ``persistent_class`` record from ``rips_points_classes``, use the
+    same threshold and leave both indices at zero. The modulus defaults to
+    the record's modulus or 2 for indexed selection.
+    """
+    threads = _n_jobs(n_jobs)
+    buf, n, d = _points(points)
+    return _class_artifact(
+        ("points", buf, n, d),
+        max_dim, threshold, modulus, space_index, basis_index,
+        persistent_class, threads=threads,
     )
-    return _persistent_result(raw)
 
 
 def persistent_class_square(
     distances,
     max_dim=1,
     threshold=None,
-    modulus=2,
+    modulus=None,
     space_index=0,
     basis_index=0,
+    *,
+    persistent_class=None,
 ):
-    """Build an artifact from a symmetric square distance matrix."""
-    rows = _square_rows(distances, "distances must be a square matrix")
-    raw = _core.persistent_class_square(
-        _points(rows),
-        int(max_dim),
-        threshold,
-        int(modulus),
-        int(space_index),
-        int(basis_index),
+    """Build an artifact from a symmetric square distance matrix.
+
+    ``persistent_class`` accepts a record from ``rips_condensed_classes``
+    for the same distances and threshold. Leave both indices at zero with
+    a record. The modulus defaults to the record's modulus or 2 for indexed
+    selection.
+    """
+    buf, n = _square(distances)
+    return _class_artifact(
+        ("square", buf, n, 0),
+        max_dim, threshold, modulus, space_index, basis_index, persistent_class,
     )
-    return _persistent_result(raw)
 
 
 def persistent_circular_sparse(
@@ -178,110 +258,111 @@ def persistent_circular_sparse(
     triplets,
     max_dim=1,
     threshold=None,
-    modulus=47,
+    modulus=None,
     tolerance=1e-10,
     max_iterations=10_000,
     space_index=0,
     basis_index=0,
     integral_lift=None,
+    *,
+    persistent_class=None,
 ):
     """Build a selected persistent circular coordinate on sparse input.
 
-    The class is selected by ``space_index`` and ``basis_index`` in the native
-    producer. ``integral_lift`` is validated as integer edge rows and supports
-    modulus two. The result carries the nested class witnesses and coordinate.
+    Indexed selection defaults to modulus 47. With a ``persistent_class``
+    record from ``rips_sparse_classes``, use the same threshold and leave
+    both indices at zero. An explicit modulus must match the record.
+    Modulus 2 requires an ``integral_lift`` of integer edge rows.
     """
-    raw = _core.persistent_circular_sparse(
-        int(n),
-        _triplets(triplets),
-        int(max_dim),
-        threshold,
-        int(modulus),
-        float(tolerance),
-        int(max_iterations),
-        int(space_index),
-        int(basis_index),
-        _integral_lift(integral_lift),
+    buf, count = _triplets(triplets)
+    return _coordinate_artifact(
+        ("sparse", buf, _integer(n, "n"), count),
+        max_dim, threshold, modulus, tolerance, max_iterations,
+        space_index, basis_index, integral_lift, persistent_class,
     )
-    return _persistent_coordinate_result(raw)
 
 
 def persistent_circular_condensed(
     data,
     max_dim=1,
     threshold=None,
-    modulus=47,
+    modulus=None,
     tolerance=1e-10,
     max_iterations=10_000,
     space_index=0,
     basis_index=0,
     integral_lift=None,
+    *,
+    persistent_class=None,
 ):
-    """Build a selected persistent circular coordinate from ``pdist`` data."""
-    raw = _core.persistent_circular_condensed(
-        _float_values(data),
-        int(max_dim),
-        threshold,
-        int(modulus),
-        float(tolerance),
-        int(max_iterations),
-        int(space_index),
-        int(basis_index),
-        _integral_lift(integral_lift),
+    """Build a selected persistent circular coordinate from ``pdist`` data.
+
+    With a ``persistent_class`` record from ``rips_condensed_classes``, use the
+    same threshold and leave both indices at zero. The modulus defaults to
+    the record's modulus or 47 for indexed selection. Modulus 2 requires
+    an ``integral_lift``.
+    """
+    buf, count = _condensed(data)
+    return _coordinate_artifact(
+        ("condensed", buf, 0, count),
+        max_dim, threshold, modulus, tolerance, max_iterations,
+        space_index, basis_index, integral_lift, persistent_class,
     )
-    return _persistent_coordinate_result(raw)
 
 
 def persistent_circular_points(
     points,
     max_dim=1,
     threshold=None,
-    modulus=47,
+    modulus=None,
     tolerance=1e-10,
     max_iterations=10_000,
-    threads=1,
+    n_jobs=1,
     space_index=0,
     basis_index=0,
     integral_lift=None,
+    *,
+    persistent_class=None,
 ):
-    """Build a coordinate from all finite pairwise Euclidean distances."""
-    raw = _core.persistent_circular_points(
-        _points(points),
-        int(max_dim),
-        threshold,
-        int(modulus),
-        float(tolerance),
-        int(max_iterations),
-        int(threads),
-        int(space_index),
-        int(basis_index),
-        _integral_lift(integral_lift),
+    """Build a coordinate from all finite pairwise Euclidean distances.
+
+    With a ``persistent_class`` record from ``rips_points_classes``, use the
+    same threshold and leave both indices at zero. The modulus defaults to
+    the record's modulus or 47 for indexed selection. Modulus 2 requires
+    an ``integral_lift``.
+    """
+    threads = _n_jobs(n_jobs)
+    buf, n, d = _points(points)
+    return _coordinate_artifact(
+        ("points", buf, n, d),
+        max_dim, threshold, modulus, tolerance, max_iterations,
+        space_index, basis_index, integral_lift, persistent_class, threads=threads,
     )
-    return _persistent_coordinate_result(raw)
 
 
 def persistent_circular_square(
     distances,
     max_dim=1,
     threshold=None,
-    modulus=47,
+    modulus=None,
     tolerance=1e-10,
     max_iterations=10_000,
     space_index=0,
     basis_index=0,
     integral_lift=None,
+    *,
+    persistent_class=None,
 ):
-    """Build a coordinate from a symmetric square distance matrix."""
-    rows = _square_rows(distances, "distances must be a square matrix")
-    raw = _core.persistent_circular_square(
-        _points(rows),
-        int(max_dim),
-        threshold,
-        int(modulus),
-        float(tolerance),
-        int(max_iterations),
-        int(space_index),
-        int(basis_index),
-        _integral_lift(integral_lift),
+    """Build a coordinate from a symmetric square distance matrix.
+
+    ``persistent_class`` accepts a record from ``rips_condensed_classes``
+    for the same distances and threshold. Leave both indices at zero with
+    a record. The modulus defaults to the record's modulus or 47 for indexed
+    selection. Modulus 2 requires an ``integral_lift``.
+    """
+    buf, n = _square(distances)
+    return _coordinate_artifact(
+        ("square", buf, n, 0),
+        max_dim, threshold, modulus, tolerance, max_iterations,
+        space_index, basis_index, integral_lift, persistent_class,
     )
-    return _persistent_coordinate_result(raw)

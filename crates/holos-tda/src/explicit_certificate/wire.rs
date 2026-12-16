@@ -2,10 +2,11 @@ use sha2::{Digest, Sha256};
 
 use crate::certificate::{CertificateError, CertificateLimits, CertificateTerm, ChangeColumn};
 use crate::filtration::{FilteredSimplex, FilteredSimplicialComplex, ScalarGrade};
+use crate::wire::{Reader, WireSink, put_f64, put_u16, put_u32, put_u64, put_usize};
 use crate::{Bar, Diagram};
 
 use super::ExplicitReductionCertificate;
-use super::validation::{certificate_error, simplex_limit};
+use super::validation::certificate_error;
 
 const MAGIC: &[u8; 8] = b"HOLOSEXP";
 const VERSION: u16 = 1;
@@ -18,25 +19,38 @@ pub(super) fn encode_payload(
     certificate: &ExplicitReductionCertificate,
 ) -> Result<Vec<u8>, CertificateError> {
     let mut output = Vec::new();
-    output.extend_from_slice(MAGIC);
-    put_u16(&mut output, VERSION);
-    output.push(F64_BITS_CODEC);
-    put_usize(
-        &mut output,
-        certificate.max_homology_dimension,
-        "homology dimension",
-    )?;
-    put_u32(&mut output, certificate.modulus);
-    encode_complex(&mut output, &certificate.complex)?;
-    encode_columns(&mut output, &certificate.columns)?;
-    encode_diagram(&mut output, &certificate.diagram)?;
+    write_payload(&mut output, certificate)?;
     Ok(output)
 }
 
-pub(super) fn compute_digest(
+impl ExplicitReductionCertificate {
+    pub(super) fn compute_digest(&self) -> Result<[u8; 32], CertificateError> {
+        let mut hash = Sha256::new();
+        write_payload(&mut hash, self)?;
+        Ok(hash.finalize().into())
+    }
+}
+
+fn write_payload(
+    output: &mut impl WireSink,
     certificate: &ExplicitReductionCertificate,
-) -> Result<[u8; 32], CertificateError> {
-    Ok(Sha256::digest(encode_payload(certificate)?).into())
+) -> Result<(), CertificateError> {
+    output.put(MAGIC);
+    put_u16(output, VERSION);
+    output.put(&[F64_BITS_CODEC]);
+    put_usize(
+        output,
+        certificate.max_homology_dimension,
+        "homology dimension",
+    )?;
+    put_u32(output, certificate.modulus);
+    encode_complex(output, &certificate.complex)?;
+    encode_columns(output, &certificate.columns)?;
+    encode_diagram(output, &certificate.diagram)
+}
+
+pub(super) fn digest_payload(payload: &[u8]) -> [u8; 32] {
+    Sha256::digest(payload).into()
 }
 
 pub(super) fn decode_digest(
@@ -49,7 +63,7 @@ pub(super) fn decode_digest(
         ));
     }
     let payload_length = bytes.len() - 32;
-    let expected: [u8; 32] = Sha256::digest(&bytes[..payload_length]).into();
+    let expected = digest_payload(&bytes[..payload_length]);
     let digest: [u8; 32] = bytes[payload_length..]
         .try_into()
         .expect("32-byte explicit certificate digest");
@@ -101,7 +115,7 @@ fn decode_prefix(reader: &mut Reader<'_>) -> Result<(), CertificateError> {
 }
 
 fn encode_complex(
-    output: &mut Vec<u8>,
+    output: &mut impl WireSink,
     complex: &FilteredSimplicialComplex<ScalarGrade>,
 ) -> Result<(), CertificateError> {
     put_usize(output, complex.vertex_labels().len(), "vertex label count")?;
@@ -119,7 +133,7 @@ fn encode_complex(
 }
 
 fn encode_simplex(
-    output: &mut Vec<u8>,
+    output: &mut impl WireSink,
     simplex: &FilteredSimplex<ScalarGrade>,
 ) -> Result<(), CertificateError> {
     put_usize(output, simplex.vertices().len(), "simplex vertex count")?;
@@ -131,7 +145,7 @@ fn encode_simplex(
 }
 
 fn encode_columns(
-    output: &mut Vec<u8>,
+    output: &mut impl WireSink,
     dimensions: &[Vec<ChangeColumn>],
 ) -> Result<(), CertificateError> {
     put_usize(output, dimensions.len(), "boundary dimension count")?;
@@ -148,12 +162,12 @@ fn encode_columns(
     Ok(())
 }
 
-fn encode_diagram(output: &mut Vec<u8>, diagram: &Diagram) -> Result<(), CertificateError> {
+fn encode_diagram(output: &mut impl WireSink, diagram: &Diagram) -> Result<(), CertificateError> {
     put_usize(output, diagram.bars.len(), "diagram bar count")?;
     for bar in &diagram.bars {
         put_usize(output, bar.dim, "bar dimension")?;
-        put_u64(output, bar.birth.to_bits());
-        put_u64(output, bar.death.to_bits());
+        put_f64(output, bar.birth);
+        put_f64(output, bar.death);
     }
     Ok(())
 }
@@ -167,17 +181,13 @@ fn decode_complex(
     let expected_dimensions = max_homology_dimension
         .checked_add(2)
         .ok_or_else(|| certificate_error("explicit simplex dimension count overflows"))?;
-    let dimension_limit = limits
-        .max_dimension
-        .checked_add(2)
-        .ok_or_else(|| certificate_error("explicit dimension limit overflows"))?;
-    let dimension_count = reader.bounded_usize("simplex dimension count", dimension_limit)?;
+    let dimension_count = reader.bounded_usize("simplex dimension count", expected_dimensions)?;
     if dimension_count != expected_dimensions {
         return Err(certificate_error(
             "explicit simplex dimension count is not canonical",
         ));
     }
-    reader.require_bytes(
+    reader.require(
         dimension_count,
         WIRE_USIZE_BYTES,
         "simplex dimension headers",
@@ -192,7 +202,7 @@ fn decode_complex(
 
 fn decode_labels(reader: &mut Reader<'_>, maximum: usize) -> Result<Vec<usize>, CertificateError> {
     let count = reader.bounded_usize("vertex label count", maximum)?;
-    reader.require_bytes(count, WIRE_USIZE_BYTES, "vertex labels")?;
+    reader.require(count, WIRE_USIZE_BYTES, "vertex labels")?;
     let mut labels = Vec::with_capacity(count);
     for _ in 0..count {
         labels.push(reader.usize()?);
@@ -205,12 +215,12 @@ fn decode_simplex_dimension(
     dimension: usize,
     limits: CertificateLimits,
 ) -> Result<Vec<FilteredSimplex<ScalarGrade>>, CertificateError> {
-    let count = reader.bounded_usize("simplex count", simplex_limit(dimension, limits))?;
+    let count = reader.bounded_usize("simplex count", limits.simplex_limit(dimension))?;
     let minimum_width = dimension
         .checked_add(3)
         .and_then(|fields| fields.checked_mul(WIRE_USIZE_BYTES))
         .ok_or_else(|| certificate_error("simplex byte count overflows"))?;
-    reader.require_bytes(count, minimum_width, "simplices")?;
+    reader.require(count, minimum_width, "simplices")?;
     let mut simplices = Vec::with_capacity(count);
     for _ in 0..count {
         simplices.push(decode_simplex(reader, dimension)?);
@@ -231,13 +241,13 @@ fn decode_simplex(
             "explicit simplex has the wrong vertex count",
         ));
     }
-    reader.require_bytes(vertex_count, WIRE_USIZE_BYTES, "simplex vertices")?;
+    reader.require(vertex_count, WIRE_USIZE_BYTES, "simplex vertices")?;
     let mut vertices = Vec::with_capacity(vertex_count);
     for _ in 0..vertex_count {
         vertices.push(reader.usize()?);
     }
-    let grade = ScalarGrade::new(f64::from_bits(reader.u64()?))
-        .map_err(|error| certificate_error(error.to_string()))?;
+    let grade =
+        ScalarGrade::new(reader.f64()?).map_err(|error| certificate_error(error.to_string()))?;
     Ok(FilteredSimplex::new(vertices, grade))
 }
 
@@ -257,7 +267,7 @@ fn decode_columns(
             "explicit boundary dimension count is not canonical",
         ));
     }
-    reader.require_bytes(count, WIRE_USIZE_BYTES, "boundary dimension headers")?;
+    reader.require(count, WIRE_USIZE_BYTES, "boundary dimension headers")?;
     let mut total_terms = 0usize;
     let mut dimensions = Vec::with_capacity(count);
     for dimension in 1..=count {
@@ -285,7 +295,7 @@ fn decode_change_dimension(
             "explicit change column count is not canonical",
         ));
     }
-    reader.require_bytes(count, WIRE_USIZE_BYTES, "change column headers")?;
+    reader.require(count, WIRE_USIZE_BYTES, "change column headers")?;
     let mut columns = Vec::with_capacity(count);
     for target in 0..count {
         columns.push(decode_change_column(
@@ -315,7 +325,7 @@ fn decode_change_column(
             "explicit change terms exceed their limit",
         ));
     }
-    reader.require_bytes(count, CHANGE_TERM_BYTES, "change terms")?;
+    reader.require(count, CHANGE_TERM_BYTES, "change terms")?;
     let mut terms = Vec::with_capacity(count);
     for _ in 0..count {
         terms.push(decode_change_term(reader, target, modulus)?);
@@ -344,7 +354,7 @@ fn decode_diagram(
     limits: CertificateLimits,
 ) -> Result<Diagram, CertificateError> {
     let count = reader.bounded_usize("diagram bar count", limits.max_bars)?;
-    reader.require_bytes(count, BAR_BYTES, "diagram bars")?;
+    reader.require(count, BAR_BYTES, "diagram bars")?;
     let mut diagram = Diagram::default();
     diagram.bars.reserve(count);
     for _ in 0..count {
@@ -363,8 +373,8 @@ fn decode_bar(
     max_homology_dimension: usize,
 ) -> Result<Bar, CertificateError> {
     let dim = reader.bounded_usize("bar dimension", max_homology_dimension)?;
-    let birth = f64::from_bits(reader.u64()?);
-    let death = f64::from_bits(reader.u64()?);
+    let birth = reader.f64()?;
+    let death = reader.f64()?;
     if !birth.is_finite() || birth < 0.0 || death.is_nan() || death <= birth {
         return Err(certificate_error(
             "explicit diagram contains an invalid bar",
@@ -382,117 +392,6 @@ fn diagram_is_canonical(diagram: &Diagram) -> bool {
             .then(pair[0].death.total_cmp(&pair[1].death))
             != std::cmp::Ordering::Greater
     })
-}
-
-fn put_u16(output: &mut Vec<u8>, value: u16) {
-    output.extend_from_slice(&value.to_be_bytes());
-}
-
-fn put_u32(output: &mut Vec<u8>, value: u32) {
-    output.extend_from_slice(&value.to_be_bytes());
-}
-
-fn put_u64(output: &mut Vec<u8>, value: u64) {
-    output.extend_from_slice(&value.to_be_bytes());
-}
-
-fn put_usize(output: &mut Vec<u8>, value: usize, label: &str) -> Result<(), CertificateError> {
-    let value = u64::try_from(value)
-        .map_err(|_| certificate_error(format!("{label} does not fit the wire integer")))?;
-    put_u64(output, value);
-    Ok(())
-}
-
-struct Reader<'a> {
-    bytes: &'a [u8],
-    position: usize,
-}
-
-impl<'a> Reader<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, position: 0 }
-    }
-
-    fn remaining(&self) -> usize {
-        self.bytes.len() - self.position
-    }
-
-    fn take(&mut self, count: usize) -> Result<&'a [u8], CertificateError> {
-        let end = self
-            .position
-            .checked_add(count)
-            .ok_or_else(|| certificate_error("explicit read position overflows"))?;
-        let bytes = self
-            .bytes
-            .get(self.position..end)
-            .ok_or_else(|| certificate_error("explicit certificate is truncated"))?;
-        self.position = end;
-        Ok(bytes)
-    }
-
-    fn u8(&mut self) -> Result<u8, CertificateError> {
-        Ok(self.take(1)?[0])
-    }
-
-    fn u16(&mut self) -> Result<u16, CertificateError> {
-        Ok(u16::from_be_bytes(
-            self.take(2)?.try_into().expect("two-byte explicit slice"),
-        ))
-    }
-
-    fn u32(&mut self) -> Result<u32, CertificateError> {
-        Ok(u32::from_be_bytes(
-            self.take(4)?.try_into().expect("four-byte explicit slice"),
-        ))
-    }
-
-    fn u64(&mut self) -> Result<u64, CertificateError> {
-        Ok(u64::from_be_bytes(
-            self.take(8)?.try_into().expect("eight-byte explicit slice"),
-        ))
-    }
-
-    fn usize(&mut self) -> Result<usize, CertificateError> {
-        usize::try_from(self.u64()?)
-            .map_err(|_| certificate_error("explicit integer does not fit usize"))
-    }
-
-    fn bounded_usize(&mut self, label: &str, maximum: usize) -> Result<usize, CertificateError> {
-        let value = self.usize()?;
-        if value > maximum {
-            return Err(certificate_error(format!(
-                "{label} {value} exceeds its limit {maximum}"
-            )));
-        }
-        Ok(value)
-    }
-
-    fn require_bytes(
-        &self,
-        count: usize,
-        minimum_width: usize,
-        label: &str,
-    ) -> Result<(), CertificateError> {
-        let required = count
-            .checked_mul(minimum_width)
-            .ok_or_else(|| certificate_error(format!("{label} minimum byte count overflows")))?;
-        let remaining = self.remaining();
-        if required > remaining {
-            return Err(certificate_error(format!(
-                "{label} requires at least {required} bytes, only {remaining} remain"
-            )));
-        }
-        Ok(())
-    }
-
-    fn finish(&self) -> Result<(), CertificateError> {
-        if self.position != self.bytes.len() {
-            return Err(certificate_error(
-                "explicit certificate has trailing payload bytes",
-            ));
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]

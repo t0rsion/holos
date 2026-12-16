@@ -1,11 +1,11 @@
-use crate::ProofLimits;
 use crate::circular::CircularProofLimits;
+use crate::{PersistentSourceEdge, ProofLimits};
 
 /// Limits for independent bipersistence replay.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct BipersistenceProofLimits {
-    /// General graph, simplex, and coefficient limits.
+    /// Graph, simplex, and coefficient limits. Simplex limits apply per grid node.
     pub proof: ProofLimits,
     /// Largest scale-axis count.
     pub max_scales: usize,
@@ -17,9 +17,9 @@ pub struct BipersistenceProofLimits {
     pub max_regions: usize,
     /// Largest stored class-atlas count.
     pub max_class_atlases: usize,
-    /// Largest direct-sum dimension used by one rectangle query.
+    /// Largest direct-sum dimension used by one rectangle or connected-region query.
     pub max_linear_variables: usize,
-    /// Largest sparse coefficient count used by one rectangle query.
+    /// Largest sparse coefficient count used by one rectangle or connected-region query.
     pub max_linear_terms: usize,
     /// Limits for each nested circular-coordinate proof.
     pub circular: CircularProofLimits,
@@ -98,13 +98,6 @@ impl Grade {
     pub(crate) fn precedes(self, other: Self) -> bool {
         self.scale <= other.scale && self.density <= other.density
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct WeightedEdge {
-    pub(crate) u: usize,
-    pub(crate) v: usize,
-    pub(crate) value_bits: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -220,7 +213,7 @@ pub(crate) struct CircularFamilyClaim {
 
 pub(crate) struct Claim {
     pub(crate) vertex_count: usize,
-    pub(crate) edges: Vec<WeightedEdge>,
+    pub(crate) edges: Vec<PersistentSourceEdge>,
     pub(crate) threshold_bits: u64,
     pub(crate) modulus: u32,
     pub(crate) scale_bits: Vec<u64>,

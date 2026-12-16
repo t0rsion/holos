@@ -16,7 +16,7 @@ fn sparse_cofacets_match_dense_default() {
     for _ in 0..4000 {
         let n = 4 + rng.below(9);
         let (sparse, dense) = random_graph(&mut rng, n);
-        let bt = BinomialTable::new(n, 6).unwrap();
+        let bt = BinomialTable::new(n, 6, 2).unwrap();
         let dim = 1 + rng.below(3); // base simplex dimension 1..=3
         if dim + 1 > n {
             continue;
@@ -78,7 +78,7 @@ fn sparse_cofacets_empty_intersections() {
         inf, inf, inf, inf, inf, // 5-*
     ])
     .unwrap();
-    let bt = BinomialTable::new(6, 6).unwrap();
+    let bt = BinomialTable::new(6, 6, 2).unwrap();
 
     // {0,1}: common neighbor 2 (non-empty). {0,3}: 0->{1,2}, 3->{4}, no
     // common vertex (empty intersection, both lists non-empty). {0,5}:
@@ -136,7 +136,7 @@ fn wide_simplices_spill_to_the_heap() {
     }
     let sparse = graph(n, &triplets);
     let dense = densify(&sparse);
-    let bt = BinomialTable::new(n, INLINE_VERTS + 4).unwrap();
+    let bt = BinomialTable::new(n, INLINE_VERTS + 4, 2).unwrap();
     // Widths on both sides of the inline bound, including the first
     // width that spills.
     for width in [

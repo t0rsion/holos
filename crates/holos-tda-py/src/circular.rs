@@ -4,15 +4,20 @@ use pyo3::prelude::*;
 
 use super::common::*;
 
+pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_function(wrap_pyfunction!(circular_from_rows, module)?)?;
+    module.add_function(wrap_pyfunction!(circular_from_class, module)?)
+}
+
 pub(crate) fn circular_params(tolerance: f64, max_iterations: usize) -> CircularCoordinateParams {
     CircularCoordinateParams::default()
         .with_tolerance(tolerance)
         .with_max_iterations(max_iterations)
 }
 
-pub(crate) fn normalized_cocycle(
+fn normalized_cocycle(
     graph: &SparseDistanceMatrix,
-    terms: Vec<(usize, usize, i64)>,
+    terms: CocycleRows,
     modulus: u32,
     scale: f64,
 ) -> holos_tda::Result<holos_tda::Cocycle> {
@@ -32,9 +37,7 @@ pub(crate) fn normalized_cocycle(
     )
 }
 
-pub(crate) fn circular_coordinate_record(
-    coordinate: &CircularCoordinate,
-) -> CircularCoordinateRecord {
+fn circular_coordinate_record(coordinate: &CircularCoordinate) -> CircularCoordinateRecord {
     (
         coordinate.phase.clone(),
         coordinate.field_multiplier,
@@ -50,75 +53,16 @@ pub(crate) fn circular_coordinate_record(
     )
 }
 
-pub(crate) fn circular_result(
-    graph: &SparseDistanceMatrix,
-    other: Option<&SparseDistanceMatrix>,
-    terms: Vec<(usize, usize, i64)>,
-    scale: f64,
-    modulus: u32,
-    params: CircularCoordinateParams,
-    integral: Option<Vec<(usize, usize, i64)>>,
-) -> holos_tda::Result<CircularResult> {
-    let cocycle = normalized_cocycle(graph, terms, modulus, scale)?;
-    circular_result_from_cocycle(graph, other, cocycle, params, integral.map(integral_terms))
-}
-
-pub(crate) fn circular_result_for_class(
+fn circular_result_for_class(
     graph: &SparseDistanceMatrix,
     other: Option<&SparseDistanceMatrix>,
     persistent_class: PersistentClassInput,
-    tolerance: f64,
-    max_iterations: usize,
+    params: CircularCoordinateParams,
     integral: Option<Vec<(usize, usize, i64)>>,
 ) -> holos_tda::Result<CircularResult> {
-    let (
-        birth,
-        death,
-        modulus,
-        scale,
-        terms,
-        (group_id, class_id, basis_index, source_digest, class_digest),
-        (provenance_birth, provenance_death, provenance_modulus, provenance_scale),
-    ) = persistent_class;
-    let group_id = parse_digest(&group_id, "class space identifier")?;
-    let class_id = parse_digest(&class_id, "class identifier")?;
-    let source_graph_digest = parse_digest(&source_digest, "graph digest")?;
-    let class_digest = parse_digest(&class_digest, "class identity digest")?;
-    let cocycle = normalized_cocycle(graph, terms, modulus, scale)?;
-    let interval = Bar {
-        dim: 1,
-        birth,
-        death: death.unwrap_or(f64::INFINITY),
-    };
-    let provenance_interval = Bar {
-        dim: 1,
-        birth: provenance_birth,
-        death: provenance_death.unwrap_or(f64::INFINITY),
-    };
-    let provenance = PersistentClassProvenance::from_parts(
-        source_graph_digest,
-        class_digest,
-        provenance_interval,
-        provenance_modulus,
-        provenance_scale,
-    );
-    let class = PersistentClass {
-        id: BasisClassId::from_bytes(class_id),
-        group_id: IntervalGroupId::from_bytes(group_id),
-        basis_index,
-        interval,
-        cocycle,
-        provenance: Some(provenance),
-    };
+    let class = persistent_class_from_input(persistent_class)?;
     class.validate_provenance(graph)?;
-    let params = circular_params(tolerance, max_iterations);
-    circular_result_from_cocycle(
-        graph,
-        other,
-        class.cocycle,
-        params,
-        integral.map(integral_terms),
-    )
+    circular_result_from_cocycle(graph, other, class.cocycle, params, integral)
 }
 
 fn circular_result_from_cocycle(
@@ -126,8 +70,9 @@ fn circular_result_from_cocycle(
     other: Option<&SparseDistanceMatrix>,
     cocycle: holos_tda::Cocycle,
     params: CircularCoordinateParams,
-    integral: Option<Vec<holos_tda::IntegralCocycleTerm>>,
+    integral: Option<Vec<(usize, usize, i64)>>,
 ) -> holos_tda::Result<CircularResult> {
+    let integral = integral.map(integral_terms);
     let coordinate = match integral.as_deref() {
         Some(integral) => {
             holos_tda::circular_coordinate_with_integral_lift(graph, &cocycle, integral, params)?
@@ -142,7 +87,9 @@ fn circular_result_from_cocycle(
     }
 }
 
-fn integral_terms(terms: Vec<(usize, usize, i64)>) -> Vec<holos_tda::IntegralCocycleTerm> {
+pub(crate) fn integral_terms(
+    terms: Vec<(usize, usize, i64)>,
+) -> Vec<holos_tda::IntegralCocycleTerm> {
     terms
         .into_iter()
         .map(|(u, v, coefficient)| holos_tda::IntegralCocycleTerm { u, v, coefficient })
@@ -162,24 +109,6 @@ fn reject_modulus_two_continuation(
     Ok(())
 }
 
-fn parse_digest(value: &str, label: &str) -> holos_tda::Result<[u8; 32]> {
-    if value.len() != 64 {
-        return Err(holos_tda::Error::InvalidInput(format!(
-            "persistent class {label} must contain 64 hexadecimal characters"
-        )));
-    }
-    let mut digest = [0u8; 32];
-    for (index, pair) in value.as_bytes().chunks_exact(2).enumerate() {
-        let pair = std::str::from_utf8(pair).map_err(|_| {
-            holos_tda::Error::InvalidInput(format!("persistent class {label} is not hexadecimal"))
-        })?;
-        digest[index] = u8::from_str_radix(pair, 16).map_err(|_| {
-            holos_tda::Error::InvalidInput(format!("persistent class {label} is not hexadecimal"))
-        })?;
-    }
-    Ok(digest)
-}
-
 fn continued_result(
     graph: &SparseDistanceMatrix,
     other: &SparseDistanceMatrix,
@@ -187,21 +116,16 @@ fn continued_result(
     first: CircularCoordinateRecord,
     params: CircularCoordinateParams,
 ) -> holos_tda::Result<CircularResult> {
-    let continuation = continue_circular_coordinate(graph, coordinate, other, params)?;
+    let (artifact, continuation) =
+        CircularCoordinateArtifact::build_continuation(graph, coordinate, other, params)?;
     let kind = continuation_kind(continuation.topology.kind);
     let continued = continuation
         .coordinate
         .as_ref()
         .map(circular_coordinate_record);
-    let artifact = CircularCoordinateArtifact::from_continuation(
-        graph,
-        coordinate,
-        other,
-        &continuation,
-        params.cohomology,
-    )?
-    .encode()
-    .map_err(|error| holos_tda::Error::InvalidInput(error.to_string()))?;
+    let artifact = artifact
+        .encode()
+        .map_err(|error| holos_tda::Error::InvalidInput(error.to_string()))?;
     Ok((
         artifact,
         first,
@@ -231,242 +155,120 @@ fn single_result(
     Ok((artifact, first, "single".into(), 0, None))
 }
 
-pub(crate) fn dense_graph(data: Vec<f64>, scale: f64) -> holos_tda::Result<SparseDistanceMatrix> {
-    let lower = pdist_to_lower(data)?;
-    let matrix = DistanceMatrix::from_condensed(lower)?;
-    let mut triplets = Vec::new();
-    for u in 0..matrix.len() {
-        for v in u + 1..matrix.len() {
-            let value = matrix.get(u, v);
-            if value.is_finite() && value <= scale {
-                triplets.push((u, v, value));
-            }
+fn circular_graphs(
+    source: &str,
+    data: (&[u8], usize, usize),
+    other: (Option<&[u8]>, usize, usize),
+    scale: f64,
+    threads: usize,
+    modulus: u32,
+    has_integral: bool,
+) -> holos_tda::Result<(SparseDistanceMatrix, Option<SparseDistanceMatrix>)> {
+    let (other, other_n, other_count) = other;
+    reject_modulus_two_continuation(modulus, other.is_some(), has_integral)?;
+    let graph = circular_graph(source, data, scale, threads)?;
+    let other = other
+        .map(|bytes| circular_graph(source, (bytes, other_n, other_count), scale, threads))
+        .transpose()?;
+    Ok((graph, other))
+}
+
+fn circular_graph(
+    source: &str,
+    (data, n, count): (&[u8], usize, usize),
+    scale: f64,
+    threads: usize,
+) -> holos_tda::Result<SparseDistanceMatrix> {
+    match source {
+        "sparse" => sparse_graph(n, data, count),
+        "condensed" => condensed_graph(data, count, scale),
+        "points" => {
+            let flat = decode_points(data, n, count)?;
+            PointCloudGraph::build_flat(
+                &flat,
+                count,
+                PointCloudParams::new(scale).with_threads(threads),
+            )
+            .map(PointCloudGraph::into_matrix)
         }
+        _ => Err(holos_tda::Error::InvalidInput(format!(
+            "unknown circular graph representation {source:?}"
+        ))),
     }
-    SparseDistanceMatrix::from_triplets(matrix.len(), &triplets)
 }
 
 #[pyfunction]
-#[pyo3(signature = (n, triplets, cocycle, scale, modulus=47, tolerance=1e-10, max_iterations=10_000, other_triplets=None, integral_lift=None))]
+#[pyo3(signature = (source, data, n, count, cocycle, scale, modulus, tolerance, max_iterations, threads, other, other_n, other_count, integral_lift))]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn circular_sparse(
+fn circular_from_rows(
     py: Python<'_>,
+    source: &str,
+    data: &[u8],
     n: usize,
-    triplets: Vec<(usize, usize, f64)>,
-    cocycle: Vec<(usize, usize, i64)>,
-    scale: f64,
-    modulus: u32,
-    tolerance: f64,
-    max_iterations: usize,
-    other_triplets: Option<Vec<(usize, usize, f64)>>,
-    integral_lift: Option<Vec<(usize, usize, i64)>>,
-) -> PyResult<CircularResult> {
-    py.detach(|| {
-        reject_modulus_two_continuation(modulus, other_triplets.is_some(), integral_lift.is_some())
-            .map_err(to_err)?;
-        let graph = SparseDistanceMatrix::from_triplets(n, &triplets).map_err(to_err)?;
-        let other = other_triplets
-            .map(|terms| SparseDistanceMatrix::from_triplets(n, &terms))
-            .transpose()
-            .map_err(to_err)?;
-        circular_result(
-            &graph,
-            other.as_ref(),
-            cocycle,
-            scale,
-            modulus,
-            circular_params(tolerance, max_iterations),
-            integral_lift,
-        )
-        .map_err(to_err)
-    })
-}
-
-#[pyfunction]
-#[pyo3(signature = (n, triplets, persistent_class, tolerance=1e-10, max_iterations=10_000, other_triplets=None, integral_lift=None))]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn circular_sparse_class(
-    py: Python<'_>,
-    n: usize,
-    triplets: Vec<(usize, usize, f64)>,
-    persistent_class: PersistentClassInput,
-    tolerance: f64,
-    max_iterations: usize,
-    other_triplets: Option<Vec<(usize, usize, f64)>>,
-    integral_lift: Option<Vec<(usize, usize, i64)>>,
-) -> PyResult<CircularResult> {
-    py.detach(|| {
-        reject_modulus_two_continuation(
-            persistent_class.2,
-            other_triplets.is_some(),
-            integral_lift.is_some(),
-        )
-        .map_err(to_err)?;
-        let graph = SparseDistanceMatrix::from_triplets(n, &triplets).map_err(to_err)?;
-        let other = other_triplets
-            .map(|terms| SparseDistanceMatrix::from_triplets(n, &terms))
-            .transpose()
-            .map_err(to_err)?;
-        circular_result_for_class(
-            &graph,
-            other.as_ref(),
-            persistent_class,
-            tolerance,
-            max_iterations,
-            integral_lift,
-        )
-        .map_err(to_err)
-    })
-}
-
-#[pyfunction]
-#[pyo3(signature = (data, cocycle, scale, modulus=47, tolerance=1e-10, max_iterations=10_000, other=None, integral_lift=None))]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn circular_condensed(
-    py: Python<'_>,
-    data: Vec<f64>,
-    cocycle: Vec<(usize, usize, i64)>,
-    scale: f64,
-    modulus: u32,
-    tolerance: f64,
-    max_iterations: usize,
-    other: Option<Vec<f64>>,
-    integral_lift: Option<Vec<(usize, usize, i64)>>,
-) -> PyResult<CircularResult> {
-    py.detach(|| {
-        reject_modulus_two_continuation(modulus, other.is_some(), integral_lift.is_some())
-            .map_err(to_err)?;
-        let graph = dense_graph(data, scale).map_err(to_err)?;
-        let other = other
-            .map(|values| dense_graph(values, scale))
-            .transpose()
-            .map_err(to_err)?;
-        circular_result(
-            &graph,
-            other.as_ref(),
-            cocycle,
-            scale,
-            modulus,
-            circular_params(tolerance, max_iterations),
-            integral_lift,
-        )
-        .map_err(to_err)
-    })
-}
-
-#[pyfunction]
-#[pyo3(signature = (data, persistent_class, tolerance=1e-10, max_iterations=10_000, other=None, integral_lift=None))]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn circular_condensed_class(
-    py: Python<'_>,
-    data: Vec<f64>,
-    persistent_class: PersistentClassInput,
-    tolerance: f64,
-    max_iterations: usize,
-    other: Option<Vec<f64>>,
-    integral_lift: Option<Vec<(usize, usize, i64)>>,
-) -> PyResult<CircularResult> {
-    py.detach(|| {
-        reject_modulus_two_continuation(
-            persistent_class.2,
-            other.is_some(),
-            integral_lift.is_some(),
-        )
-        .map_err(to_err)?;
-        let scale = persistent_class.3;
-        let graph = dense_graph(data, scale).map_err(to_err)?;
-        let other = other
-            .map(|values| dense_graph(values, scale))
-            .transpose()
-            .map_err(to_err)?;
-        circular_result_for_class(
-            &graph,
-            other.as_ref(),
-            persistent_class,
-            tolerance,
-            max_iterations,
-            integral_lift,
-        )
-        .map_err(to_err)
-    })
-}
-
-#[pyfunction]
-#[pyo3(signature = (points, cocycle, scale, modulus=47, tolerance=1e-10, max_iterations=10_000, threads=1, other=None, integral_lift=None))]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn circular_points(
-    py: Python<'_>,
-    points: Vec<Vec<f64>>,
-    cocycle: Vec<(usize, usize, i64)>,
+    count: usize,
+    cocycle: CocycleRows,
     scale: f64,
     modulus: u32,
     tolerance: f64,
     max_iterations: usize,
     threads: usize,
-    other: Option<Vec<Vec<f64>>>,
+    other: Option<&[u8]>,
+    other_n: usize,
+    other_count: usize,
     integral_lift: Option<Vec<(usize, usize, i64)>>,
 ) -> PyResult<CircularResult> {
     py.detach(|| {
-        reject_modulus_two_continuation(modulus, other.is_some(), integral_lift.is_some())
-            .map_err(to_err)?;
-        let graph =
-            PointCloudGraph::build(&points, PointCloudParams::new(scale).with_threads(threads))
-                .map_err(to_err)?;
-        let other = other
-            .map(|points| {
-                PointCloudGraph::build(&points, PointCloudParams::new(scale).with_threads(threads))
-            })
-            .transpose()
-            .map_err(to_err)?;
-        circular_result(
-            graph.matrix(),
-            other.as_ref().map(PointCloudGraph::matrix),
-            cocycle,
+        let (graph, other) = circular_graphs(
+            source,
+            (data, n, count),
+            (other, other_n, other_count),
             scale,
+            threads,
             modulus,
-            circular_params(tolerance, max_iterations),
-            integral_lift,
+            integral_lift.is_some(),
         )
-        .map_err(to_err)
+        .map_err(to_err)?;
+        let params = circular_params(tolerance, max_iterations);
+        let cocycle = normalized_cocycle(&graph, cocycle, modulus, scale).map_err(to_err)?;
+        circular_result_from_cocycle(&graph, other.as_ref(), cocycle, params, integral_lift)
+            .map_err(to_err)
     })
 }
 
 #[pyfunction]
-#[pyo3(signature = (points, persistent_class, tolerance=1e-10, max_iterations=10_000, threads=1, other=None, integral_lift=None))]
+#[pyo3(signature = (source, data, n, count, persistent_class, tolerance, max_iterations, threads, other, other_n, other_count, integral_lift))]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn circular_points_class(
+fn circular_from_class(
     py: Python<'_>,
-    points: Vec<Vec<f64>>,
+    source: &str,
+    data: &[u8],
+    n: usize,
+    count: usize,
     persistent_class: PersistentClassInput,
     tolerance: f64,
     max_iterations: usize,
     threads: usize,
-    other: Option<Vec<Vec<f64>>>,
+    other: Option<&[u8]>,
+    other_n: usize,
+    other_count: usize,
     integral_lift: Option<Vec<(usize, usize, i64)>>,
 ) -> PyResult<CircularResult> {
     py.detach(|| {
-        reject_modulus_two_continuation(
+        let (graph, other) = circular_graphs(
+            source,
+            (data, n, count),
+            (other, other_n, other_count),
+            persistent_class.3,
+            threads,
             persistent_class.2,
-            other.is_some(),
             integral_lift.is_some(),
         )
         .map_err(to_err)?;
-        let scale = persistent_class.3;
-        let graph =
-            PointCloudGraph::build(&points, PointCloudParams::new(scale).with_threads(threads))
-                .map_err(to_err)?;
-        let other = other
-            .map(|points| {
-                PointCloudGraph::build(&points, PointCloudParams::new(scale).with_threads(threads))
-            })
-            .transpose()
-            .map_err(to_err)?;
         circular_result_for_class(
-            graph.matrix(),
-            other.as_ref().map(PointCloudGraph::matrix),
+            &graph,
+            other.as_ref(),
             persistent_class,
-            tolerance,
-            max_iterations,
+            circular_params(tolerance, max_iterations),
             integral_lift,
         )
         .map_err(to_err)

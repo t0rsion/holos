@@ -348,6 +348,14 @@ fn declared_grid_round_trips_and_independent_checker_accepts() {
     let bytes = artifact.encode(limits).unwrap();
     let decoded = BipersistenceArtifact::decode(&bytes, limits).unwrap();
     assert_eq!(decoded, artifact);
+    let (vertices, edges) = decoded.source();
+    assert_eq!(vertices, degree_rips.source().len());
+    assert!(edges.eq(degree_rips.source().edges()));
+    assert_eq!(decoded.scales().collect::<Vec<_>>(), module.scales());
+    assert_eq!(decoded.minimum_degrees(), module.minimum_degrees());
+    assert_eq!(decoded.modulus(), module.modulus());
+    assert_eq!(decoded.nodes(), module.nodes());
+    assert_eq!(decoded.cover_maps(), module.cover_maps());
     let checked = verify_bipersistence(&bytes, BipersistenceProofLimits::default()).unwrap();
     assert_eq!(checked.scales, 2);
     assert_eq!(checked.density_levels, 2);
@@ -400,6 +408,45 @@ fn artifact_and_module() -> (BipersistenceArtifact, crate::BipersistenceModule) 
     let filtration =
         DegreeRipsBifiltration::from_graph(&graph(), DegreeRipsParams::default()).unwrap();
     BipersistenceArtifact::build(&filtration, 47, BipersistenceArtifactLimits::default()).unwrap()
+}
+
+#[test]
+fn artifact_byte_limit_includes_the_digest() {
+    let (artifact, _) = artifact_and_module();
+    let bytes = artifact.encode(Default::default()).unwrap();
+    let mut limits = BipersistenceArtifactLimits {
+        max_bytes: bytes.len(),
+        ..Default::default()
+    };
+    let mut checker = BipersistenceProofLimits::default();
+    checker.proof.max_bytes = limits.max_bytes;
+    artifact.verify(limits).unwrap();
+    assert_eq!(artifact.encode(limits).unwrap(), bytes);
+    let decoded = BipersistenceArtifact::decode(&bytes, limits).unwrap();
+    assert_eq!(decoded, artifact);
+    verify_bipersistence(&bytes, checker).unwrap();
+
+    limits.max_bytes -= 1;
+    checker.proof.max_bytes = limits.max_bytes;
+    assert!(artifact.encode(limits).is_err());
+    assert!(BipersistenceArtifact::decode(&bytes, limits).is_err());
+    assert!(verify_bipersistence(&bytes, checker).is_err());
+    assert!(artifact.verify(limits).is_err());
+}
+
+#[test]
+fn encode_rejects_stale_digest_for_valid_claim() {
+    let (mut artifact, module) = artifact_and_module();
+    let rectangle =
+        crate::BipersistenceRectangle::new(Bigrade::new(1, 1), Bigrade::new(2, 3)).unwrap();
+    artifact.rectangles.push(BipersistenceRectangleClaim {
+        rectangle,
+        rank: module.rectangle_rank(rectangle).unwrap(),
+    });
+    let error = artifact
+        .encode(BipersistenceArtifactLimits::default())
+        .unwrap_err();
+    assert!(error.to_string().contains("digest differs"));
 }
 
 fn assert_collection_limits(
@@ -496,6 +543,82 @@ fn class_atlas_collection_limit_is_transactional() {
 }
 
 #[test]
+fn decoded_module_keeps_queries_separate_from_recorded_claims() {
+    let (mut artifact, module) = artifact_and_module();
+    let limits = BipersistenceArtifactLimits::default();
+    let [atlas, _] = class_atlases(&module);
+    artifact
+        .record_class_atlas(&module, &atlas, limits)
+        .unwrap();
+    artifact
+        .record_circular_family(&module, &atlas, Default::default(), limits)
+        .unwrap();
+    let bytes = artifact.encode(limits).unwrap();
+    let (mut decoded, replayed) =
+        BipersistenceArtifact::decode_with_module(&bytes, limits).unwrap();
+
+    let lower = Bigrade::new(1, 1);
+    let upper = Bigrade::new(1, 3);
+    assert_eq!(
+        replayed.map(lower, upper).unwrap(),
+        module.map(lower, upper).unwrap()
+    );
+    let region =
+        BipersistenceRegion::new(vec![Bigrade::new(0, 2), lower, Bigrade::new(1, 2)]).unwrap();
+    assert_eq!(replayed.region_rank(&region).unwrap(), 0);
+    assert!(decoded.regions().is_empty());
+    assert_eq!(decoded, artifact);
+
+    decoded
+        .record_region(&replayed, region.clone(), limits)
+        .unwrap();
+    artifact.record_region(&module, region, limits).unwrap();
+    assert_eq!(decoded, artifact);
+    assert_eq!(decoded.regions()[0].rank, 0);
+    let updated = decoded.encode(limits).unwrap();
+    let checked = verify_bipersistence(&updated, BipersistenceProofLimits::default()).unwrap();
+    assert_eq!(checked.regions, 1);
+    assert_eq!(checked.circular_families, 1);
+}
+
+#[test]
+fn decode_with_families_returns_only_recorded_families() {
+    use crate::CircularCoordinateFamilyStatus;
+
+    let (mut artifact, module) = artifact_and_module();
+    let limits = BipersistenceArtifactLimits {
+        max_circular_families: 1,
+        ..Default::default()
+    };
+    let atlases = class_atlases(&module);
+    for atlas in &atlases {
+        artifact.record_class_atlas(&module, atlas, limits).unwrap();
+    }
+    let expected = artifact
+        .record_circular_family(&module, &atlases[1], Default::default(), limits)
+        .unwrap();
+    let mut bytes = artifact.encode(limits).unwrap();
+    let (decoded, families) = BipersistenceArtifact::decode_with_families(&bytes, limits).unwrap();
+    assert_eq!(decoded, artifact);
+    assert_eq!(families, [expected]);
+    let entries = &families[0].entries;
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry.status.coordinate().is_some())
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry.status == CircularCoordinateFamilyStatus::NotAttempted)
+    );
+
+    *bytes.last_mut().unwrap() ^= 1;
+    let error = BipersistenceArtifact::decode_with_families(&bytes, limits).unwrap_err();
+    assert!(error.to_string().contains("digest differs"));
+}
+
+#[test]
 fn circular_family_collection_limit_is_transactional() {
     let (mut artifact, module) = artifact_and_module();
     let atlases = class_atlases(&module);
@@ -511,12 +634,14 @@ fn circular_family_collection_limit_is_transactional() {
             ..Default::default()
         },
         |artifact, alternate, limits| {
-            artifact.record_circular_family(
-                &module,
-                &atlases[usize::from(alternate)],
-                Default::default(),
-                limits,
-            )
+            artifact
+                .record_circular_family(
+                    &module,
+                    &atlases[usize::from(alternate)],
+                    Default::default(),
+                    limits,
+                )
+                .map(drop)
         },
     );
 }
@@ -614,8 +739,14 @@ fn circular_family_failure_statuses_round_trip_through_checker() {
     assert!(statuses[1] + statuses[2] > 0);
 
     let bytes = artifact.encode(limits).unwrap();
-    let decoded = BipersistenceArtifact::decode(&bytes, limits).unwrap();
+    let (decoded, families) = BipersistenceArtifact::decode_with_families(&bytes, limits).unwrap();
     assert_eq!(decoded, artifact);
+    assert!(
+        families[0]
+            .entries
+            .iter()
+            .any(|entry| entry.status == crate::CircularCoordinateFamilyStatus::SolveFailed)
+    );
     let checked = verify_bipersistence(&bytes, BipersistenceProofLimits::default()).unwrap();
     assert_eq!(checked.circular_family_successes, statuses[0]);
     assert_eq!(checked.circular_family_lift_failures, statuses[1]);
@@ -646,6 +777,10 @@ fn checker_accepts_failure_annotation_that_linked_producer_replay_rejects() {
     assert!(checked.is_ok());
     let replay_error = BipersistenceArtifact::decode(&bytes, limits).unwrap_err();
     assert!(replay_error.to_string().contains("exact replay"));
+    let error = BipersistenceArtifact::decode_with_families(&bytes, limits).unwrap_err();
+    assert_eq!(error.to_string(), replay_error.to_string());
+    let error = BipersistenceArtifact::decode_with_module(&bytes, limits).unwrap_err();
+    assert_eq!(error.to_string(), replay_error.to_string());
 }
 
 #[test]

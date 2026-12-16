@@ -1,11 +1,12 @@
 //! Class-extension fibers and connected atlas regions.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 
 use crate::Result;
 
-use super::linear::{affine_solution, coordinate_vector, public_terms};
+use super::linear::{coordinate_vector, public_terms};
 use super::{Bigrade, BipersistenceModule, BipersistenceTerm};
+use crate::linear::{SparseVector, affine_solution};
 
 /// Classification of the affine extension fiber at one grid node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -76,19 +77,29 @@ impl BipersistenceModule {
                 "a bipersistence class atlas needs a nonzero base class".into(),
             ));
         }
-        let mut extensions = Vec::new();
+        let width = self.density_count() - base_grade.density();
+        let mut extensions: Vec<ClassExtension> =
+            Vec::with_capacity((self.scale_count() - base_grade.scale()) * width);
+        // The base is fixed. Equal target graphs give the same canonical
+        // basis and restriction to the base, hence the same affine fiber.
+        let mut positions = BTreeMap::<usize, usize>::new();
         for scale in base_grade.scale()..self.scale_count() {
             for density in base_grade.density()..self.density_count() {
                 let grade = Bigrade::new(scale, density);
-                extensions.push(self.extension_at_grade(base_grade, grade, &base)?);
+                let state = self.space_position(grade);
+                let extension = if let Some(&index) = positions.get(&state) {
+                    ClassExtension {
+                        grade,
+                        ..extensions[index].clone()
+                    }
+                } else {
+                    positions.insert(state, extensions.len());
+                    self.extension_at_grade(base_grade, grade, &base)?
+                };
+                extensions.push(extension);
             }
         }
-        let regions = extension_regions(
-            base_grade,
-            self.scale_count(),
-            self.density_count(),
-            &extensions,
-        );
+        let regions = extension_regions(width, &extensions);
         Ok(CohomologyClassAtlas {
             base_grade,
             base_class: public_terms(&base),
@@ -101,12 +112,15 @@ impl BipersistenceModule {
         &self,
         base_grade: Bigrade,
         grade: Bigrade,
-        base: &super::linear::SparseVector,
+        base: &SparseVector,
     ) -> Result<ClassExtension> {
-        let map = self.map(base_grade, grade)?;
-        let linear = self.linear_from_public(&map)?;
-        let (kind, class, ambiguity) = match affine_solution(&linear.columns, base, self.modulus())
-        {
+        let linear = self.linear_map(base_grade, grade)?;
+        let (kind, class, ambiguity) = match affine_solution(
+            &linear.columns,
+            base,
+            linear.target_rank,
+            u64::from(self.modulus()),
+        ) {
             None => (ClassExtensionKind::NoExtension, Vec::new(), Vec::new()),
             Some((particular, kernel)) if kernel.is_empty() => (
                 ClassExtensionKind::Unique,
@@ -128,31 +142,23 @@ impl BipersistenceModule {
     }
 }
 
-fn extension_regions(
-    base: Bigrade,
-    scale_count: usize,
-    density_count: usize,
-    extensions: &[ClassExtension],
-) -> Vec<ClassExtensionRegion> {
-    let by_grade = extensions
-        .iter()
-        .map(|extension| (extension.grade, extension))
-        .collect::<BTreeMap<_, _>>();
-    let mut visited = BTreeSet::new();
+fn extension_regions(width: usize, extensions: &[ClassExtension]) -> Vec<ClassExtensionRegion> {
+    let mut visited = vec![false; extensions.len()];
     let mut regions = Vec::new();
-    for extension in extensions {
-        if !visited.insert(extension.grade) {
+    for (start, extension) in extensions.iter().enumerate() {
+        if visited[start] {
             continue;
         }
+        visited[start] = true;
         let label = (extension.kind, extension.ambiguity.len());
-        let mut queue = VecDeque::from([extension.grade]);
+        let mut queue = VecDeque::from([start]);
         let mut grades = Vec::new();
-        while let Some(grade) = queue.pop_front() {
-            grades.push(grade);
-            for neighbor in grade_neighbors(grade, base, scale_count, density_count) {
-                let candidate = by_grade[&neighbor];
-                if (candidate.kind, candidate.ambiguity.len()) == label && visited.insert(neighbor)
-                {
+        while let Some(index) = queue.pop_front() {
+            grades.push(extensions[index].grade);
+            for neighbor in grid_neighbors(index, width, extensions.len()) {
+                let candidate = &extensions[neighbor];
+                if !visited[neighbor] && (candidate.kind, candidate.ambiguity.len()) == label {
+                    visited[neighbor] = true;
                     queue.push_back(neighbor);
                 }
             }
@@ -168,24 +174,14 @@ fn extension_regions(
     regions
 }
 
-fn grade_neighbors(
-    grade: Bigrade,
-    base: Bigrade,
-    scale_count: usize,
-    density_count: usize,
-) -> Vec<Bigrade> {
-    let mut neighbors = Vec::with_capacity(4);
-    if grade.scale() > base.scale() {
-        neighbors.push(Bigrade::new(grade.scale() - 1, grade.density()));
-    }
-    if grade.scale() + 1 < scale_count {
-        neighbors.push(Bigrade::new(grade.scale() + 1, grade.density()));
-    }
-    if grade.density() > base.density() {
-        neighbors.push(Bigrade::new(grade.scale(), grade.density() - 1));
-    }
-    if grade.density() + 1 < density_count {
-        neighbors.push(Bigrade::new(grade.scale(), grade.density() + 1));
-    }
-    neighbors
+fn grid_neighbors(index: usize, width: usize, len: usize) -> impl Iterator<Item = usize> {
+    let column = index % width;
+    [
+        index.checked_sub(width),
+        (index + width < len).then_some(index + width),
+        (column > 0).then(|| index - 1),
+        (column + 1 < width).then_some(index + 1),
+    ]
+    .into_iter()
+    .flatten()
 }

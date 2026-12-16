@@ -5,189 +5,292 @@ use crate::distances::Distances;
 use crate::field::{Coeffs, Entry, HeapEntry};
 use crate::simplex::Simplex;
 
+use super::dim0::EdgeKey;
 use super::pairing::insert_vertex;
-use super::{Engine, PairScratch, Pairing};
+use super::{ColumnScratch, Engine, Pairing};
+
+/// Include every row through one complete diameter level.
+#[derive(Clone, Copy)]
+pub(super) struct Band {
+    pub(super) dim: usize,
+    pub(super) through: f64,
+}
 
 impl<'a, C: Coeffs + Sync, D: Distances + Sync> Engine<'a, C, D> {
-    /// Apply the apparent-pair shortcut to pivot `p` when it fits. On a hit,
-    /// fold the paired facet's coboundary into the working column and return
-    /// the next pivot. `None` means `p` is a genuine pivot.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn reduce_apparent_facet(
+    /// Serial lookups borrow an earlier V-column. Parallel lookups return
+    /// a snapshot that remains valid if the owner is displaced.
+    pub(crate) fn reduce_column<V: AsRef<[Entry]>>(
+        &self,
+        column: Simplex,
+        dim: usize,
+        work: &mut ColumnScratch,
+        has_pivot: impl Fn(u64) -> bool,
+        owner: impl Fn(u64) -> Option<(u64, Simplex, V)>,
+    ) -> Option<Entry> {
+        let terminal = self.effective_threshold.min(self.dist.max_distance());
+        let full = Band {
+            dim,
+            through: terminal,
+        };
+        // Larger rows cannot affect a pivot in the prefix. On exhaustion
+        // the current cochain is closed through this diameter.
+        let through = match dim {
+            1 => 2.0 * column.diameter,
+            2 | 3 => column.diameter,
+            _ => terminal,
+        };
+        if through >= terminal {
+            return self.reduce_through(column, full, work, has_pivot, owner);
+        }
+        let prefix = Band { dim, through };
+        if let Some(p) = self.reduce_through(column, prefix, work, &has_pivot, &owner) {
+            return Some(p);
+        }
+        let edge = (dim == 1).then_some(column);
+        if let Some((lead, edges)) = self.sweep_for(edge, work, 0) {
+            return self.sweep_tail(edges, lead, through, work, owner);
+        }
+        self.rebuild_above(column, through, full, work);
+        self.reduce_rows(full, work, owner, edge)
+    }
+
+    fn sweep_for(
+        &self,
+        edge: Option<Simplex>,
+        work: &mut ColumnScratch,
+        pending: usize,
+    ) -> Option<(Simplex, &[EdgeKey])> {
+        let edge = edge?;
+        let limit = self.min_sweep_entries?;
+        if work.reduction.len() < 16 || pending < limit {
+            return None;
+        }
+        let edges = self.edge_order.as_deref()?;
+        if limit > 0 {
+            work.coboundary = BinaryHeap::new();
+        } else {
+            work.coboundary.clear();
+        }
+        Some((edge, edges))
+    }
+
+    pub(super) fn reduce_through<V: AsRef<[Entry]>>(
+        &self,
+        column: Simplex,
+        band: Band,
+        work: &mut ColumnScratch,
+        has_pivot: impl Fn(u64) -> bool,
+        owner: impl Fn(u64) -> Option<(u64, Simplex, V)>,
+    ) -> Option<Entry> {
+        work.reduction.clear();
+        if let Some(pivot) = self.init_coboundary(column, band, has_pivot, work) {
+            return Some(pivot);
+        }
+        self.reduce_rows(band, work, owner, None)
+    }
+
+    fn reduce_rows<V: AsRef<[Entry]>>(
+        &self,
+        band: Band,
+        work: &mut ColumnScratch,
+        owner: impl Fn(u64) -> Option<(u64, Simplex, V)>,
+        edge: Option<Simplex>,
+    ) -> Option<Entry> {
+        let mut p = self.ops.pop_pivot(&mut work.coboundary)?;
+        loop {
+            if let Some((coeff, lead, terms)) = owner(self.ops.index(p)) {
+                self.fold_reducer(p, coeff, lead, terms.as_ref(), band, work);
+            } else if !self.reduce_apparent_facet(p, band, work) {
+                return Some(p);
+            }
+            // Canceled rows can hide a complete diameter boundary at the
+            // heap top. The next nonzero pivot is still pending.
+            let next = self.ops.pop_pivot(&mut work.coboundary)?;
+            let ready = edge.filter(|_| next.diameter > p.diameter);
+            let pending = work.coboundary.len() + 1;
+            if let Some((lead, edges)) = self.sweep_for(ready, work, pending) {
+                return self.sweep_tail(edges, lead, p.diameter, work, owner);
+            }
+            p = next;
+        }
+    }
+
+    fn rebuild_above(&self, column: Simplex, through: f64, band: Band, work: &mut ColumnScratch) {
+        debug_assert!(work.coboundary.is_empty());
+        // Index zero comes last at each diameter. The lead stays implicit.
+        // `pop_pivot` combines the cofacets of repeated signed terms.
+        let last = Simplex {
+            index: 0,
+            diameter: through,
+        };
+        let lead = self.ops.pack(column.diameter, column.index, 1);
+        let terms = work.reduction.iter().map(|term| term.entry());
+        let mut rows = std::mem::take(&mut work.coboundary).into_vec();
+        for entry in std::iter::once(lead).chain(terms) {
+            self.bt
+                .unrank(self.ops.index(entry), band.dim, self.n, &mut work.vertices);
+            self.for_each_row_after(entry, &work.vertices, band, last, |row| rows.push(row));
+        }
+        work.coboundary = BinaryHeap::from(rows);
+    }
+
+    pub(crate) fn column_terms<'w>(&self, work: &'w mut ColumnScratch) -> &'w [Entry] {
+        work.terms.clear();
+        self.drain_into(&mut work.reduction, &mut work.terms);
+        &work.terms
+    }
+
+    /// The signed facet that cancels an apparent pivot.
+    pub(super) fn apparent_term(
         &self,
         p: Entry,
         dim: usize,
-        working_red: &mut BinaryHeap<HeapEntry>,
-        working_cob: &mut BinaryHeap<HeapEntry>,
-        verts: &mut Vec<usize>,
-        pairs: &mut PairScratch,
-    ) -> Option<Option<Entry>> {
+        work: &mut ColumnScratch,
+    ) -> Option<Entry> {
         if !self.params.use_apparent_pairs {
             return None;
         }
         let simplex = self.ops.simplex(p);
-        self.bt.unrank(simplex.index, dim + 1, self.n, verts);
-        let pair = self.zero_apparent(verts, simplex, dim + 1, Pairing::Facet, pairs)?;
-        // Ripser negates the facet's boundary coefficient so the pivot cancels
-        // exactly.
-        let coeff = self
-            .ops
-            .neg(self.ops.mul(self.ops.sign(pair.k), self.ops.coeff(p)));
-        let e = self.ops.pack(pair.other.diameter, pair.other.index, coeff);
-        // The classifier left the facet's vertices in the scratch.
-        self.add_coboundary_with(e, &pairs.facet, dim, working_red, working_cob);
-        Some(self.get_pivot(working_cob))
+        self.bt
+            .unrank(simplex.index, dim + 1, self.n, &mut work.vertices);
+        let pair = self.zero_apparent(
+            &work.vertices,
+            simplex,
+            dim + 1,
+            Pairing::Facet,
+            &mut work.pairs,
+        )?;
+        let coeff = self.ops.neg(self.ops.mul_sign(pair.k, self.ops.coeff(p)));
+        Some(self.ops.pack(pair.other.diameter, pair.other.index, coeff))
     }
 
-    /// Enumerate the coboundary of `column` and return its pivot, as
-    /// ripser's init_coboundary_and_get_pivot does. When the emergent
-    /// shortcut fires, the pivot comes back without building the working
-    /// column. `working_cob` stays as the caller left it. A pivot beside an
-    /// empty `working_cob` marks that case. `has_pivot` answers whether a
-    /// given cofacet index is already a claimed pivot. A caller whose
-    /// answer can go stale must test the pivot again itself.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn init_coboundary(
+    fn reduce_apparent_facet(&self, p: Entry, band: Band, work: &mut ColumnScratch) -> bool {
+        let Some(e) = self.apparent_term(p, band.dim, work) else {
+            return false;
+        };
+        work.reduction.push(HeapEntry::new(e));
+        self.for_each_row_after(e, &work.pairs.facet, band, self.ops.simplex(p), |row| {
+            work.coboundary.push(row)
+        });
+        true
+    }
+
+    /// Return an emergent pivot or build the coboundary through the band.
+    /// A worker that loses an emergent claim retries with that pivot occupied.
+    pub(super) fn init_coboundary(
         &self,
         column: Simplex,
-        dim: usize,
+        band: Band,
         has_pivot: impl Fn(u64) -> bool,
-        working_cob: &mut BinaryHeap<HeapEntry>,
-        cofacet_buf: &mut Vec<Entry>,
-        verts: &mut Vec<usize>,
-        cofacet_verts: &mut Vec<usize>,
-        pairs: &mut PairScratch,
+        work: &mut ColumnScratch,
     ) -> Option<Entry> {
+        let dim = band.dim;
+        let verts = &mut work.vertices;
+        let cofacet_verts = &mut work.cofacet_vertices;
+        let pairs = &mut work.pairs;
         self.bt.unrank(column.index, dim, self.n, verts);
-        cofacet_buf.clear();
+        let mut heap = std::mem::take(&mut work.coboundary).into_vec();
+        heap.clear();
         let mut check_emergent = self.params.use_emergent_pairs;
-        let emergent = self
-            .dist
-            .for_each_cofacet(&self.bt, column, verts, dim, false, |cf| {
-                if !self.in_complex(cf.diameter) {
-                    return ControlFlow::Continue(());
-                }
-                let cofacet = self.ops.pack(cf.diameter, cf.index, self.ops.sign(cf.k));
-                cofacet_buf.push(cofacet);
-                if check_emergent && cf.diameter == column.diameter {
-                    // The map lookup is far cheaper than the apparent-facet
-                    // test, so gate that test behind the lookup.
-                    if !has_pivot(cf.index) {
-                        let stolen = self.params.use_apparent_pairs && {
-                            insert_vertex(cofacet_verts, verts, cf.vertex, cf.k);
-                            self.zero_apparent(
-                                cofacet_verts,
-                                self.ops.simplex(cofacet),
-                                dim + 1,
-                                Pairing::Facet,
-                                pairs,
-                            )
-                            .is_some()
-                        };
-                        if !stolen {
-                            return ControlFlow::Break(cofacet);
-                        }
+        let emergent = self.cofacets(column, verts, dim, band.through, |cf| {
+            let cofacet = self.ops.pack(cf.diameter, cf.index, self.ops.sign(cf.k));
+            heap.push(HeapEntry::new(cofacet));
+            if check_emergent && cf.diameter == column.diameter {
+                // The map lookup is far cheaper than the apparent-facet
+                // test, so gate that test behind the lookup.
+                if !has_pivot(cf.index) {
+                    let stolen = self.params.use_apparent_pairs && {
+                        insert_vertex(cofacet_verts, verts, cf.vertex, cf.k);
+                        self.zero_apparent(
+                            cofacet_verts,
+                            self.ops.simplex(cofacet),
+                            dim + 1,
+                            Pairing::Facet,
+                            pairs,
+                        )
+                        .is_some()
+                    };
+                    if !stolen {
+                        return ControlFlow::Break(cofacet);
                     }
-                    check_emergent = false;
                 }
-                ControlFlow::Continue(())
-            });
-        if let Some(p) = emergent {
-            return Some(p);
+                check_emergent = false;
+            }
+            ControlFlow::Continue(())
+        });
+        if emergent.is_some() {
+            heap.clear();
         }
-        // One heapify orders the whole coboundary. The cofacets go into the
-        // vector the heap already owns, so a column allocates nothing the
-        // previous column did not.
-        let mut heap = std::mem::take(working_cob).into_vec();
-        heap.extend(cofacet_buf.iter().map(|&c| HeapEntry::new(c)));
-        *working_cob = BinaryHeap::from(heap);
-        self.get_pivot(working_cob)
+        work.coboundary = BinaryHeap::from(heap);
+        emergent
     }
 
-    /// Enumerate every in-complex cofacet of `column` into the working column,
-    /// with no emergent shortcut. Used by the parallel path to rebuild a
-    /// column whose emergent claim lost its race.
-    pub(crate) fn build_full_coboundary(
+    /// Fold the leading simplex and V-column of the reducer into the working
+    /// column. Their combined rows preceding `p` cancel in the field. The
+    /// factor cancels row `p` itself, so only later rows need to be added.
+    pub(super) fn fold_reducer(
         &self,
-        column: Simplex,
-        dim: usize,
-        working_cob: &mut BinaryHeap<HeapEntry>,
-        verts: &mut Vec<usize>,
+        p: Entry,
+        other_coeff: u64,
+        leading: Simplex,
+        v: &[Entry],
+        band: Band,
+        work: &mut ColumnScratch,
     ) {
-        self.bt.unrank(column.index, dim, self.n, verts);
-        // Same heapify as [`Engine::init_coboundary`].
-        let mut heap = std::mem::take(working_cob).into_vec();
-        self.dist.for_each_cofacet_bounded(
-            &self.bt,
-            column,
-            verts,
-            dim,
-            false,
-            self.effective_threshold,
-            |cf| {
-                heap.push(HeapEntry::new(self.ops.pack(
-                    cf.diameter,
-                    cf.index,
-                    self.ops.sign(cf.k),
-                )));
-                ControlFlow::<()>::Continue(())
-            },
-        );
-        *working_cob = BinaryHeap::from(heap);
+        let dim = band.dim;
+        let verts = &mut work.vertices;
+        let pivot = self.ops.simplex(p);
+        for entry in self.scaled_reducer(p, other_coeff, leading, v) {
+            self.bt.unrank(self.ops.index(entry), dim, self.n, verts);
+            work.reduction.push(HeapEntry::new(entry));
+            self.for_each_row_after(entry, verts, band, pivot, |row| work.coboundary.push(row));
+        }
     }
 
-    /// Push a dim-d entry into the V-column. Push its regenerated coboundary,
-    /// scaled by the entry's coefficient, into the working column.
-    pub(crate) fn add_simplex_coboundary(
-        &self,
-        entry: Entry,
-        dim: usize,
-        working_red: &mut BinaryHeap<HeapEntry>,
-        working_cob: &mut BinaryHeap<HeapEntry>,
-        verts: &mut Vec<usize>,
-    ) {
-        self.bt.unrank(self.ops.index(entry), dim, self.n, verts);
-        self.add_coboundary_with(entry, verts, dim, working_red, working_cob);
+    pub(super) fn scaled_reducer<'s>(
+        &'s self,
+        p: Entry,
+        other_coeff: u64,
+        leading: Simplex,
+        v: &'s [Entry],
+    ) -> impl Iterator<Item = Entry> + 's {
+        let factor = self.ops.factor(self.ops.coeff(p), other_coeff);
+        let lead = self.ops.pack(leading.diameter, leading.index, factor);
+        let tail = v.iter().map(move |&term| {
+            self.ops.pack(
+                term.diameter,
+                self.ops.index(term),
+                self.ops.mul(self.ops.coeff(term), factor),
+            )
+        });
+        std::iter::once(lead).chain(tail)
     }
 
-    /// [`Engine::add_simplex_coboundary`] for a caller that already holds the
-    /// entry's vertex set.
-    pub(crate) fn add_coboundary_with(
+    fn for_each_row_after(
         &self,
         entry: Entry,
         verts: &[usize],
-        dim: usize,
-        working_red: &mut BinaryHeap<HeapEntry>,
-        working_cob: &mut BinaryHeap<HeapEntry>,
+        band: Band,
+        pivot: Simplex,
+        mut push: impl FnMut(HeapEntry),
     ) {
-        working_red.push(HeapEntry::new(entry));
         let ops = &self.ops;
         let entry_coeff = ops.coeff(entry);
-        let threshold = self.effective_threshold;
-        self.dist.for_each_cofacet_bounded(
-            &self.bt,
-            ops.simplex(entry),
-            verts,
-            dim,
-            false,
-            threshold,
-            |cf| {
+        let dim = band.dim;
+        self.cofacets(ops.simplex(entry), verts, dim, band.through, |cf| {
+            if cf.diameter > pivot.diameter
+                || (cf.diameter == pivot.diameter && cf.index < pivot.index)
+            {
                 let coeff = ops.mul_sign(cf.k, entry_coeff);
-                working_cob.push(HeapEntry::new(ops.pack(cf.diameter, cf.index, coeff)));
-                ControlFlow::<()>::Continue(())
-            },
-        );
-    }
-
-    pub(crate) fn get_pivot(&self, heap: &mut BinaryHeap<HeapEntry>) -> Option<Entry> {
-        let pivot = self.ops.pop_pivot(heap)?;
-        heap.push(HeapEntry::new(pivot));
-        Some(pivot)
+                push(HeapEntry::new(ops.pack(cf.diameter, cf.index, coeff)));
+            }
+            ControlFlow::<()>::Continue(())
+        });
     }
 
     /// Drain the working reduction column, cancelled in the field, into the
     /// V store.
-    pub(crate) fn drain_into(&self, heap: &mut BinaryHeap<HeapEntry>, out: &mut Vec<Entry>) {
+    pub(super) fn drain_into(&self, heap: &mut BinaryHeap<HeapEntry>, out: &mut Vec<Entry>) {
         while let Some(e) = self.ops.pop_pivot(heap) {
             out.push(e);
         }

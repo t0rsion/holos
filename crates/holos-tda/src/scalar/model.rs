@@ -1,7 +1,5 @@
 use std::fmt;
 
-use crate::collapse;
-
 /// One persistence interval. `death` is `f64::INFINITY` for essential classes.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Bar {
@@ -14,6 +12,13 @@ pub struct Bar {
 }
 
 impl Bar {
+    pub(crate) fn canonical_cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.dim
+            .cmp(&other.dim)
+            .then(self.birth.total_cmp(&other.birth))
+            .then(self.death.total_cmp(&other.death))
+    }
+
     /// True when the class never dies.
     pub fn is_essential(&self) -> bool {
         self.death == f64::INFINITY
@@ -37,12 +42,7 @@ impl Diagram {
     /// then death. The order is deterministic across runs and point
     /// permutations.
     pub fn canonicalize(&mut self) {
-        self.bars.sort_by(|a, b| {
-            a.dim
-                .cmp(&b.dim)
-                .then(a.birth.total_cmp(&b.birth))
-                .then(a.death.total_cmp(&b.death))
-        });
+        self.bars.sort_by(Bar::canonical_cmp);
     }
 }
 
@@ -62,9 +62,7 @@ pub struct RipsParams {
     pub modulus: u32,
     /// Worker threads for the run. 0 and 1 (the default) both run the
     /// serial engine. Higher values reduce each dimension concurrently.
-    /// With [`RipsParams::collapse_edges`] set and the ordered or rounds
-    /// [`RipsParams::collapse_schedule`], `threads` is the budget for the
-    /// whole pipeline. The diagram is identical at any thread count.
+    /// The diagram is identical at any thread count.
     pub threads: usize,
     /// Optimization toggle. The diagram is identical with any combination
     /// disabled. For differential testing only.
@@ -79,14 +77,8 @@ pub struct RipsParams {
     /// lists.
     pub use_adjacency_rows: bool,
     /// Collapse dominated edges before the engine runs. Off by default.
-    /// The diagram is identical either way. See [`collapse`].
+    /// The diagram is identical either way. See [`crate::collapse`].
     pub collapse_edges: bool,
-    /// The schedule the collapse uses with `collapse_edges` set. Default
-    /// [`CollapseSchedule::Serial`]. See [`CollapseSchedule`].
-    pub collapse_schedule: CollapseSchedule,
-    /// Objective and deterministic work limit for
-    /// [`CollapseSchedule::Adaptive`]. Other schedules ignore this field.
-    pub adaptive_collapse: collapse::AdaptiveCollapseParams,
     /// Which engine reduces a dense input. Default [`Engine::Auto`]. See
     /// [`Engine`].
     pub engine: Engine,
@@ -101,13 +93,10 @@ pub struct RipsParams {
 
 /// Which engine reduces a dense input.
 ///
-/// A dense matrix can be reduced as it stands, or converted to the graph
-/// of its edges at the threshold and reduced by the sparse engine. The
-/// second is faster when few pairs are edges, because the sparse
-/// enumerator walks a neighbor list where the dense one scans every
-/// vertex. `Auto` picks between them from the edge density at the resolved
-/// threshold and from the memory the conversion would take; `Dense` and
-/// `Sparse` force one.
+/// `Dense` reduces the matrix directly. `Sparse` builds a graph of the
+/// finite edges at or below the threshold. The sparse engine walks
+/// neighbor lists where the dense engine scans every vertex. `Auto`
+/// chooses between them by edge density and conversion memory.
 ///
 /// The diagram is identical under all three, bit for bit. Every simplex of
 /// the complex has diameter at most the threshold, and a diameter is the
@@ -120,28 +109,31 @@ pub struct RipsParams {
 /// pair has distance `+inf`, so it enters neither complex, and the
 /// conversion keeps exactly the pairs the dense engine admits.
 ///
-/// The rule and its constants were frozen on 2026-08-18 from disclosed
-/// engineering data. Performance assessment is WIP.
+/// For diagrams through H1, `Auto` can stop at a smaller cutoff. Every
+/// omitted edge must form a triangle with two strictly shorter edges.
+/// The new edge cannot join components or create a positive-length H1
+/// class. The shortcut also requires that no H1 class survives at the
+/// smaller cutoff, since a later triangle could kill it.
 ///
 /// A sparse input is never routed, so this setting does not reach
 /// [`crate::rips_persistence_sparse`]. With [`RipsParams::collapse_edges`] set,
 /// the collapse already produces a graph and the sparse engine reduces it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
 pub enum Engine {
-    /// Reduce a low-density dense input with the sparse engine, and every
-    /// other dense input with the dense engine. The rule takes no argument.
+    /// Select the reduction from the input and the requested dimension.
     /// The conversion has a memory budget: 32 MiB, or the bytes of the
-    /// compact matrix, whichever is larger. A matrix of mostly absent
-    /// pairs is low-density at any threshold, including an infinite one,
-    /// so it routes too.
+    /// compact matrix, whichever is larger. For H1 on dense inputs,
+    /// automatic storage can keep the compact matrix and use bit rows
+    /// to find candidate triangles.
     #[default]
     Auto,
     /// Always reduce the distance matrix as it stands.
     Dense,
-    /// Always convert to the thresholded graph and reduce that. The
-    /// conversion costs one pass over the matrix. This is an explicit
-    /// request, so the `Auto` memory budget does not apply.
+    /// Always convert to the thresholded graph. The first pass counts
+    /// neighbors and the second fills the adjacency lists. The `Auto`
+    /// memory budget does not apply.
     Sparse,
 }
 
@@ -155,9 +147,10 @@ pub enum Engine {
 ///
 /// The choice is per run and comes after the routing decision, so a run
 /// the router sends to the sparse engine never builds the full form.
-/// `Auto` selects it from the compact matrix size, a frozen budget on the
-/// added bytes, the edge count at the resolved threshold, and how many
-/// distances the fold reads. `Compact` forbids the conversion, which
+/// For H1, [`Engine::Auto`] can keep the compact matrix and use bit rows.
+/// Otherwise, `Auto` selects the full form from the compact matrix size,
+/// a budget on the added bytes, the edge count at the resolved threshold,
+/// and how many distances the fold reads. `Compact` forbids the conversion, which
 /// bounds what a run spends on the matrix. `Square` forces it and skips
 /// the budget.
 ///
@@ -172,6 +165,7 @@ pub enum Engine {
 /// [`crate::rips_persistence_sparse`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
 pub enum DenseStorage {
     /// Convert to the full form when the frozen rule selects it, and keep
     /// the compact form otherwise.
@@ -189,9 +183,10 @@ pub enum DenseStorage {
 ///
 /// Every terminal edge belongs to one vertex-biconnected block. Every
 /// terminal clique with at least two vertices lies in one such block, and
-/// every positive-dimensional cycle splits over the blocks. The engine can
-/// therefore compute H0 once on the whole graph and compute H1 and above on
-/// the cyclic blocks independently.
+/// every positive-dimensional cycle splits over the blocks. Each cyclic
+/// block contributes its finite H0 bars and all higher-dimensional bars.
+/// Each positive-weight bridge contributes one H0 death. The connected
+/// components of the whole graph give the essential H0 bars.
 ///
 /// The diagram is identical under every setting. The automatic rule uses
 /// factorization only when there are at least two cyclic blocks and the
@@ -199,6 +194,7 @@ pub enum DenseStorage {
 /// dominant block stays on the existing reducer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
 pub enum GraphFactorization {
     /// Use the frozen structural rule.
     Auto,
@@ -207,37 +203,6 @@ pub enum GraphFactorization {
     Off,
     /// Split every terminal graph.
     Force,
-}
-
-/// The collapse the pipeline runs with [`RipsParams::collapse_edges`] set.
-///
-/// Every schedule gives the same diagram. `Serial` is the default and, in
-/// the registered studies, the fastest end to end on most inputs.
-/// `Ordered` gives the serial result, bit for bit, from a parallel run.
-/// `Rounds` gives a result that does not depend on the worker count and,
-/// on some inputs, a smaller reduced graph; its cost grows faster with the
-/// edge count than the serial cost. See [`collapse`] for the schedules and
-/// their certificates.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[non_exhaustive]
-pub enum CollapseSchedule {
-    /// The serial schedule on one worker. It writes an algorithm
-    /// version 1 certificate. The reduction still uses the whole thread
-    /// budget.
-    #[default]
-    Serial,
-    /// The ordered schedule on the run's worker budget. It gives the same
-    /// reduced graph and the same certificate as `Serial`.
-    Ordered,
-    /// The rounds schedule on the run's worker budget. It writes an
-    /// algorithm version 2 certificate and gives the same result at every
-    /// worker count, but not the serial result.
-    Rounds,
-    /// The adaptive version 3 schedule. It ranks currently valid removals
-    /// by estimated downstream H1 or H2 work and can stop at a declared
-    /// work limit. It runs serially; the reduction still uses the whole
-    /// thread budget.
-    Adaptive,
 }
 
 impl Default for RipsParams {
@@ -252,8 +217,6 @@ impl Default for RipsParams {
             use_clearing: true,
             use_adjacency_rows: true,
             collapse_edges: false,
-            collapse_schedule: CollapseSchedule::Serial,
-            adaptive_collapse: collapse::AdaptiveCollapseParams::default(),
             engine: Engine::Auto,
             dense_storage: DenseStorage::Auto,
             factorization: GraphFactorization::Off,
@@ -294,27 +257,9 @@ impl RipsParams {
     }
 
     /// Collapse dominated edges before the engine runs. The diagram is
-    /// identical either way. See [`collapse`].
+    /// identical either way. See [`crate::collapse`].
     pub fn with_edge_collapse(mut self) -> Self {
         self.collapse_edges = true;
-        self
-    }
-
-    /// Collapse dominated edges with the given schedule before the engine
-    /// runs. Also sets [`RipsParams::collapse_edges`]. See
-    /// [`CollapseSchedule`].
-    pub fn with_collapse_schedule(mut self, schedule: CollapseSchedule) -> Self {
-        self.collapse_edges = true;
-        self.collapse_schedule = schedule;
-        self
-    }
-
-    /// Collapse with the adaptive version 3 schedule and the given
-    /// objective and work limit.
-    pub fn with_adaptive_collapse(mut self, params: collapse::AdaptiveCollapseParams) -> Self {
-        self.collapse_edges = true;
-        self.collapse_schedule = CollapseSchedule::Adaptive;
-        self.adaptive_collapse = params;
         self
     }
 
@@ -341,11 +286,23 @@ impl RipsParams {
 
 /// Errors from construction, validation, and IO.
 #[derive(Debug, Clone, PartialEq)]
-#[allow(missing_docs)]
 pub enum Error {
+    /// The distance is NaN or negative, or a sparse distance is not finite.
     InvalidDistance(String),
+    /// Input data or parameters fail validation.
     InvalidInput(String),
-    IndexOverflow { n: usize, dim: usize },
+    /// Packed simplex indices exceed the limit for this request.
+    IndexOverflow {
+        /// Number of vertices in the input.
+        n: usize,
+        /// Highest requested homology dimension.
+        dim: usize,
+        /// Coefficient modulus that sets the simplex-index limit.
+        modulus: u32,
+        /// Largest supported vertex count for this dimension and modulus.
+        max_vertices: usize,
+    },
+    /// An I/O operation or worker-pool setup failed.
     Io(String),
 }
 
@@ -354,9 +311,14 @@ impl fmt::Display for Error {
         match self {
             Error::InvalidDistance(msg) => write!(f, "invalid distance: {msg}"),
             Error::InvalidInput(msg) => write!(f, "invalid input: {msg}"),
-            Error::IndexOverflow { n, dim } => write!(
+            Error::IndexOverflow {
+                n,
+                dim,
+                modulus,
+                max_vertices,
+            } => write!(
                 f,
-                "simplex index space overflows u64 for {n} points in dimension {dim}"
+                "simplex indices overflow for {n} points: H{dim} over Z/{modulus} supports at most {max_vertices} points"
             ),
             Error::Io(msg) => write!(f, "io error: {msg}"),
         }

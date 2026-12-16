@@ -32,7 +32,6 @@ fn collapse_edges_keeps_the_diagram_and_reports_stats() {
     );
     assert!(n[2] > 0, "the grid must yield removals: {kept}");
     assert!(n[3] >= 2, "a removal needs a following empty pass: {kept}");
-    // The default schedule is the serial version 1 schedule.
     assert!(kept.ends_with("passes"), "expected pass wording: {kept}");
 
     let detail = line_starting(&err, "collapse detail:");
@@ -44,124 +43,19 @@ fn collapse_edges_keeps_the_diagram_and_reports_stats() {
         "unexpected detail line: {detail}"
     );
 
-    let bare = run(&[path, "--dim", "2", "--collapse-schedule", "rounds"]);
-    assert!(
-        !bare.status.success(),
-        "--collapse-schedule without --collapse-edges must be rejected"
-    );
-    assert!(
-        stderr(&bare).contains("requires --collapse-edges"),
-        "{}",
-        stderr(&bare)
-    );
-
-    // Every schedule keeps the diagram at every thread count. The ordered
-    // schedule reports passes; the rounds schedule reports rounds. At four
-    // threads the parallel schedules test a different number of edges
-    // than the serial one on this grid, which shows the flag reached the
-    // pipeline.
     let serial_detail = detail.clone();
-    for schedule in ["serial", "ordered", "rounds"] {
-        for threads in ["1", "4"] {
-            let out = run(&[
-                path,
-                "--dim",
-                "2",
-                "--collapse-edges",
-                "--collapse-schedule",
-                schedule,
-                "--threads",
-                threads,
-            ]);
-            assert!(out.status.success(), "stderr: {}", stderr(&out));
-            assert_eq!(
-                stdout(&plain),
-                stdout(&out),
-                "schedule {schedule} at {threads} threads changed the diagram"
-            );
-            let kept = line_starting(&stderr(&out), "collapse: kept");
-            let unit = if schedule == "rounds" {
-                "rounds"
-            } else {
-                "passes"
-            };
-            assert!(
-                kept.ends_with(unit),
-                "schedule {schedule}: expected {unit} wording: {kept}"
-            );
-            let this_detail = line_starting(&stderr(&out), "collapse detail:");
-            if schedule == "serial" {
-                assert_eq!(this_detail, serial_detail, "serial detail must not move");
-            } else if threads == "4" {
-                assert_ne!(
-                    this_detail, serial_detail,
-                    "schedule {schedule} at 4 threads ran the serial collapse"
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn adaptive_collapse_reports_complete_and_budget_limited_runs() {
-    let f = TempFile::new(
-        "adaptive_grid.csv",
-        "0 0\n1 0\n2 0\n0 1\n1 1\n2 1\n0 2\n1 2\n2 2\n",
-    );
-    let path = f.path().to_str().unwrap();
-    let plain = run(&[path, "--dim", "2"]);
-
-    let complete = run(&[
-        path,
-        "--dim",
-        "2",
-        "--collapse-edges",
-        "--collapse-schedule",
-        "adaptive",
-        "--collapse-objective",
-        "h2",
-    ]);
-    assert!(complete.status.success(), "stderr: {}", stderr(&complete));
-    assert_eq!(stdout(&complete), stdout(&plain));
-    let complete_err = stderr(&complete);
-    assert!(
-        line_starting(&complete_err, "collapse: kept").ends_with("passes"),
-        "{complete_err}"
-    );
-    assert!(
-        complete_err.contains("complete fixed point"),
-        "{complete_err}"
-    );
-
-    let partial = run(&[
-        path,
-        "--dim",
-        "2",
-        "--collapse-edges",
-        "--collapse-schedule",
-        "adaptive",
-        "--collapse-work-limit",
-        "0",
-    ]);
-    assert!(partial.status.success(), "stderr: {}", stderr(&partial));
-    assert_eq!(stdout(&partial), stdout(&plain));
-    assert!(
-        stderr(&partial).contains("budget-limited partial collapse, 0 work units"),
-        "{}",
-        stderr(&partial)
-    );
-
-    for args in [
-        vec![path, "--collapse-objective", "h1"],
-        vec![path, "--collapse-work-limit", "1"],
-    ] {
-        let out = run(&args);
-        assert!(!out.status.success());
-        assert!(
-            stderr(&out).contains("require --collapse-schedule adaptive"),
-            "{}",
-            stderr(&out)
+    for threads in ["1", "4"] {
+        let out = run(&[path, "--dim", "2", "--collapse-edges", "--threads", threads]);
+        assert!(out.status.success(), "stderr: {}", stderr(&out));
+        assert_eq!(
+            stdout(&plain),
+            stdout(&out),
+            "at {threads} threads changed the diagram"
         );
+        let kept = line_starting(&stderr(&out), "collapse: kept");
+        assert!(kept.ends_with("passes"), "expected passes wording: {kept}");
+        let this_detail = line_starting(&stderr(&out), "collapse detail:");
+        assert_eq!(this_detail, serial_detail, "serial detail must not move");
     }
 }
 
@@ -177,8 +71,6 @@ fn portable_collapse_artifact_verifies_in_a_separate_command() {
         "--dim",
         "2",
         "--collapse-edges",
-        "--collapse-schedule",
-        "adaptive",
         "--collapse-certificate",
         artifact_path,
     ]);
@@ -188,11 +80,15 @@ fn portable_collapse_artifact_verifies_in_a_separate_command() {
         "{}",
         stderr(&produce)
     );
+    assert_eq!(
+        line_starting(&stderr(&produce), "Verify with "),
+        "Verify with `holos verify-collapse --format lower-distance -- INPUT ARTIFACT`"
+    );
 
     let verify = run(&["verify-collapse", input_path, artifact_path]);
     assert!(verify.status.success(), "stderr: {}", stderr(&verify));
     assert!(
-        stdout(&verify).contains("verified collapse artifact: algorithm version 3"),
+        stdout(&verify).contains("verified collapse artifact: algorithm version 1"),
         "{}",
         stdout(&verify)
     );
@@ -217,4 +113,92 @@ fn portable_collapse_artifact_verifies_in_a_separate_command() {
         "{}",
         stderr(&bare)
     );
+}
+
+#[test]
+fn collapse_verification_hint_preserves_explicit_format_and_threshold() {
+    let input = TempFile::new("collapse_sparse.csv", "0 1 1\n0 2 2\n1 2 1\n");
+    let artifact = TempFile::new("collapse_sparse.hcol", "");
+    let produce = run(&[
+        input.arg(),
+        "--format",
+        "sparse",
+        "--threshold=1.5",
+        "--collapse-edges",
+        "--collapse-certificate",
+        artifact.arg(),
+    ]);
+    assert!(produce.status.success(), "{}", stderr(&produce));
+
+    let command = "verify-collapse --format sparse --threshold=1.5 --";
+    assert_eq!(
+        line_starting(&stderr(&produce), "Verify with "),
+        format!("Verify with `holos {command} INPUT ARTIFACT`")
+    );
+    replay_collapse(command, &input, &artifact);
+}
+
+fn replay_collapse(command: &str, input: &TempFile, artifact: &TempFile) {
+    let args: Vec<_> = command
+        .split_ascii_whitespace()
+        .chain([input.arg(), artifact.arg()])
+        .collect();
+    let verify = run(&args);
+    assert!(verify.status.success(), "{}", stderr(&verify));
+}
+
+#[test]
+fn sparse_collapse_verification_binds_trailing_isolates() {
+    let input = TempFile::new("collapse_isolate.sparse", "0 1 1\n0 2 1\n1 2 1\n");
+    let artifact = TempFile::new("collapse_isolate.hcol", "");
+    let produce = run(&[
+        input.arg(),
+        "--format",
+        "sparse",
+        "--vertex-count",
+        "4",
+        "--collapse-edges",
+        "--collapse-certificate",
+        artifact.arg(),
+    ]);
+    assert!(produce.status.success(), "{}", stderr(&produce));
+    assert_eq!(
+        dim_section(&stdout(&produce), 0),
+        " [0,1)\n [0,1)\n [0, )\n [0, )\n"
+    );
+
+    let hint = line_starting(&stderr(&produce), "Verify with ");
+    let command = hint
+        .strip_prefix("Verify with `holos ")
+        .unwrap()
+        .strip_suffix(" INPUT ARTIFACT`")
+        .unwrap();
+    assert!(command.contains("--vertex-count"), "{hint}");
+    replay_collapse(command, &input, &artifact);
+
+    let omitted = run(&[
+        "verify-collapse",
+        "--format=sparse",
+        input.arg(),
+        artifact.arg(),
+    ]);
+    assert!(!omitted.status.success());
+}
+
+#[test]
+fn collapse_with_representatives_preserves_an_implicit_threshold() {
+    let points = TempFile::new("collapsed_classes.csv", "0 0\n1 0\n1 1\n0 1\n0.5 0.5\n");
+    let proof = TempFile::new("collapsed_classes.hcol", "");
+    let classes = TempFile::new("collapsed_classes.json", "");
+    let out = run(&[
+        points.arg(),
+        "--collapse-edges",
+        "--collapse-certificate",
+        proof.arg(),
+        "--representatives",
+        classes.arg(),
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let verified = run(&["verify-collapse", points.arg(), proof.arg()]);
+    assert!(verified.status.success(), "{}", stderr(&verified));
 }

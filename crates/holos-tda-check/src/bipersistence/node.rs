@@ -1,8 +1,8 @@
-use crate::ProofError;
 use crate::cohomology::{Edge, Space};
+use crate::{PersistentSourceEdge, ProofError};
 
 use super::BipersistenceProofLimits;
-use super::claims::{Claim, NodeClaim, WeightedEdge};
+use super::claims::{Claim, NodeClaim};
 use super::grid::validate_axes;
 
 pub(super) struct CheckedNode {
@@ -114,10 +114,10 @@ fn active_vertices(degrees: &[usize], minimum_degree: usize) -> Vec<bool> {
         .collect()
 }
 
-fn filtered_edges(edges: &[WeightedEdge], scale: f64, active: &[bool]) -> Vec<Edge> {
+fn filtered_edges(edges: &[PersistentSourceEdge], scale: f64, active: &[bool]) -> Vec<Edge> {
     edges
         .iter()
-        .filter(|edge| f64::from_bits(edge.value_bits) <= scale && active[edge.u] && active[edge.v])
+        .filter(|edge| edge.value <= scale && active[edge.u] && active[edge.v])
         .map(|edge| Edge {
             u: edge.u,
             v: edge.v,

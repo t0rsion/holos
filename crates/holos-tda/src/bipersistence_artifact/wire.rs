@@ -2,10 +2,8 @@
 mod decode;
 #[path = "encode.rs"]
 mod encode;
-#[path = "reader.rs"]
-mod reader;
 
-use crate::{CohomologyClassAtlas, Error, Result};
+use crate::{BipersistenceModule, CircularCoordinateFamily, CohomologyClassAtlas, Result};
 
 use super::model::BipersistenceArtifact;
 use super::{
@@ -20,24 +18,48 @@ pub(super) fn encode_payload(artifact: &BipersistenceArtifact) -> Result<Vec<u8>
 impl BipersistenceArtifact {
     /// Encode canonical `HOLOSBP` version 2 bytes.
     pub fn encode(&self, limits: BipersistenceArtifactLimits) -> Result<Vec<u8>> {
-        self.verify(limits)?;
-        self.encode_after_verification(limits)
+        self.encode_with_families(limits, None)
     }
 
-    fn encode_after_verification(&self, limits: BipersistenceArtifactLimits) -> Result<Vec<u8>> {
-        let mut output = encode_payload(self)?;
+    pub(crate) fn encode_with_families(
+        &self,
+        limits: BipersistenceArtifactLimits,
+        families: Option<&mut Vec<CircularCoordinateFamily>>,
+    ) -> Result<Vec<u8>> {
+        let (mut output, ()) = self.verified_payload(limits, families, drop)?;
         output.extend_from_slice(&self.digest);
-        if output.len() > limits.max_bytes {
-            return Err(Error::InvalidInput(
-                "bipersistence artifact exceeds its byte limit".into(),
-            ));
-        }
         Ok(output)
     }
 
     /// Decode and verify canonical `HOLOSBP` version 2 bytes.
     pub fn decode(bytes: &[u8], limits: BipersistenceArtifactLimits) -> Result<Self> {
-        decode::decode_artifact(bytes, limits)
+        decode::decode_artifact(bytes, limits, None, drop).map(|(artifact, ())| artifact)
+    }
+
+    /// Decode the artifact and return the module reconstructed during verification.
+    ///
+    /// The artifact keeps its stored claims. Queries on the module use
+    /// `limits.module`. To add a claim, pass the module to a recording
+    /// method such as [`Self::record_region`].
+    pub fn decode_with_module(
+        bytes: &[u8],
+        limits: BipersistenceArtifactLimits,
+    ) -> Result<(Self, BipersistenceModule)> {
+        decode::decode_artifact(bytes, limits, None, std::convert::identity)
+    }
+
+    /// Decode the artifact and return the circular families computed during verification.
+    ///
+    /// Families follow the order of base grade and base class. Some stored
+    /// atlases have no family. [`Self::decode`] discards the coordinates and
+    /// solver diagnostics after checking each family.
+    pub fn decode_with_families(
+        bytes: &[u8],
+        limits: BipersistenceArtifactLimits,
+    ) -> Result<(Self, Vec<CircularCoordinateFamily>)> {
+        let mut families = Vec::new();
+        let (artifact, ()) = decode::decode_artifact(bytes, limits, Some(&mut families), drop)?;
+        Ok((artifact, families))
     }
 
     /// Structural counts without replaying the artifact.

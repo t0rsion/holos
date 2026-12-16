@@ -24,11 +24,7 @@ fn positive_scaling_preserves_removals_and_scales_witnesses() {
     );
     for (i, (a, b)) in base_steps.iter().zip(big_steps).enumerate() {
         assert_eq!(a.edge(), b.edge(), "step {i}: scaling changed the edge");
-        assert_eq!(
-            a.position().number(),
-            b.position().number(),
-            "step {i}: scaling changed the pass"
-        );
+        assert_eq!(a.pass(), b.pass(), "step {i}: scaling changed the pass");
         assert_eq!(
             b.value(),
             3.0 * a.value(),
@@ -119,16 +115,12 @@ fn later_pass_removability() {
     let result = assert_fixture("later_pass_removability", &dense, Some(1.0), 2, true);
     let step = step_for(&result, (0, 1)).expect("edge (0, 1) must be removable in a later pass");
     assert_eq!(
-        step.position().number(),
+        step.pass(),
         2,
         "edge (0, 1) must survive pass 1 and leave in pass 2"
     );
     assert!(
-        result
-            .certificate
-            .steps()
-            .iter()
-            .any(|s| s.position().number() == 2),
+        result.certificate.steps().iter().any(|s| s.pass() == 2),
         "no removal happened after the first pass"
     );
     assert!(
@@ -162,11 +154,7 @@ fn ties_le_vs_lt() {
         vec![(2.0, 2)],
         "the tie must be certified by the first candidate at the edge value"
     );
-    assert_eq!(
-        step.position().number(),
-        1,
-        "the tied edge must go in pass 1"
-    );
+    assert_eq!(step.pass(), 1, "the tied edge must go in pass 1");
 
     // Same graph without the (2, 3) tie: the two candidates are not adjacent,
     // so (0, 1) is never removable. This isolates the tie as the deciding

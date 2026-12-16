@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .execute import maximum, median_upper
+from .evidence import (
+    parse_edges,
+    parse_report,
+    reject_corruption,
+    sha256,
+    validate_report_grid,
+    validate_source,
+)
+from .execution_support import maximum, median_upper, require_success
 from .gardner_data import (
     EXPECTED_NODE_RANKS,
     MINIMUM_DEGREES,
@@ -58,40 +64,46 @@ def run(
     checker_times = []
     artifact_digest = None
     report_digest = None
-    report = None
-    final_artifact = None
     for repetition in range(repetitions):
         artifact = directory / f"gardner-{repetition}.holosbp"
         report_path = directory / f"gardner-{repetition}.json"
         command = _command(prepared, holos, artifact, report_path)
         elapsed, completed = _timed(command)
-        _require_success(completed, "holos bipersistence")
+        require_success(completed, "holos bipersistence")
         producer_times.append(elapsed)
         elapsed, completed = _timed([str(checker), str(artifact)])
-        _require_success(completed, "holos-check")
+        require_success(completed, "holos-check")
         checker_times.append(elapsed)
-        report = json.loads(report_path.read_text(encoding="utf-8"))
+        report = parse_report(report_path, "Gardner")
         _validate(report)
-        current_artifact_digest = _sha256(artifact)
-        current_report_digest = _sha256(report_path)
+        current_artifact_digest = sha256(artifact)
+        current_report_digest = sha256(report_path)
         if artifact_digest is not None and current_artifact_digest != artifact_digest:
             raise RuntimeError("repeated Gardner artifacts differ")
         if report_digest is not None and current_report_digest != report_digest:
             raise RuntimeError("repeated Gardner reports differ")
         artifact_digest = current_artifact_digest
         report_digest = current_report_digest
-        final_artifact = artifact
-    if report is None or final_artifact is None:
-        raise RuntimeError("Gardner study produced no artifact")
+    _validate_source(prepared, checker, artifact)
     return GardnerResult(
         report=report,
         producer_times_ns=tuple(producer_times),
         checker_times_ns=tuple(checker_times),
         artifact_sha256=artifact_digest,
         report_sha256=report_digest,
-        artifact_bytes=final_artifact.stat().st_size,
-        corruption_rejected=_reject_corruption(checker, final_artifact, directory),
+        artifact_bytes=artifact.stat().st_size,
+        corruption_rejected=reject_corruption(checker, artifact, directory),
     )
+
+
+def _validate_source(prepared: GardnerInput, checker: Path, artifact: Path) -> None:
+    if sha256(prepared.graph) != prepared.metadata["graph_sha256"]:
+        raise RuntimeError("Gardner graph changed after preparation")
+    vertices = prepared.metadata["landmarks"]
+    if not isinstance(vertices, int):
+        raise RuntimeError("Gardner landmark count must be an integer")
+    with prepared.graph.open(encoding="utf-8") as graph:
+        validate_source(checker, artifact, vertices, parse_edges(graph))
 
 
 def timing_summary(result: GardnerResult) -> dict[str, int]:
@@ -148,8 +160,7 @@ def _validate(report: dict[str, Any]) -> None:
 
 
 def _validate_grid_claims(report: dict[str, Any]) -> None:
-    if report.get("format") != "holos-degree-rips-report-v1":
-        raise RuntimeError("Gardner report has the wrong format")
+    validate_report_grid("Gardner", report, SCALES, MINIMUM_DEGREES)
     ranks = tuple(node["rank"] for node in report.get("nodes", []))
     if ranks != EXPECTED_NODE_RANKS:
         raise RuntimeError(f"Gardner node ranks changed: {ranks!r}")
@@ -157,7 +168,7 @@ def _validate_grid_claims(report: dict[str, Any]) -> None:
     if regions != [{"grades": [list(grade) for grade in REGION], "rank": 2}]:
         raise RuntimeError(f"Gardner connected-region evidence changed: {regions!r}")
     rectangles = report.get("rectangles", [])
-    if len(rectangles) != 1 or rectangles[0].get("rank") != 2:
+    if rectangles != [{"low": [0, 1], "high": [2, 2], "rank": 2}]:
         raise RuntimeError(f"Gardner rectangle evidence changed: {rectangles!r}")
 
 
@@ -197,32 +208,3 @@ def _timed(command: list[str]) -> tuple[int, subprocess.CompletedProcess[str]]:
     started = time.monotonic_ns()
     completed = subprocess.run(command, text=True, capture_output=True, check=False)
     return time.monotonic_ns() - started, completed
-
-
-def _require_success(completed: subprocess.CompletedProcess[str], label: str) -> None:
-    if completed.returncode != 0:
-        raise RuntimeError(
-            f"{label} failed with exit code {completed.returncode}: "
-            f"{completed.stdout}\n{completed.stderr}".strip()
-        )
-
-
-def _reject_corruption(checker: Path, artifact: Path, directory: Path) -> bool:
-    data = bytearray(artifact.read_bytes())
-    data[-33] ^= 1
-    corrupted = directory / "gardner-corrupted.holosbp"
-    corrupted.write_bytes(data)
-    completed = subprocess.run(
-        [str(checker), str(corrupted)], text=True, capture_output=True, check=False
-    )
-    if completed.returncode == 0:
-        raise RuntimeError("holos-check accepted a corrupted Gardner artifact")
-    return True
-
-
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1 << 20), b""):
-            digest.update(block)
-    return digest.hexdigest()

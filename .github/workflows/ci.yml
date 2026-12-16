@@ -57,7 +57,7 @@ jobs:
       - name: Check Z3 identity and bounded models
         run: |
           z3 --version
-          for model in formal/v07/check.sh formal/v09/check.sh formal/v10/check.sh; do
+          for model in formal/v07/check.sh formal/v09/check.sh; do
             timeout --foreground --signal=TERM --kill-after=30s 10m "$model"
           done
 
@@ -74,8 +74,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo package -p holos-tda --locked
-      - run: cargo package -p holos-tda-check --locked
+      - uses: dtolnay/rust-toolchain@1.85
+      - run: tools/test-packages.sh stable 1.85
 
   build:
     runs-on: ubuntu-latest
@@ -101,6 +101,29 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked
+
+  python-ml:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build -p holos-tda-check --locked
+      - run: |
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install pytest scipy scikit-learn ripser "./crates/holos-tda-py[torch]"
+          python crates/holos-tda-py/tests/smoke.py
+          python crates/holos-tda-py/tests/checked_workflows.py
+          python examples/compare_cocycles.py
+          python -m pytest -rs crates/holos-tda-py/tests/*.py examples/test_examples.py
+        env:
+          HOLOS_CHECK_BIN: ${{ github.workspace }}/target/debug/holos-check
+          OMP_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+          MKL_NUM_THREADS: "1"
+          NUMEXPR_NUM_THREADS: "1"
 
   exhaustive-oracle:
     # The `--ignored` exhaustive small-space sweep; release-gating.

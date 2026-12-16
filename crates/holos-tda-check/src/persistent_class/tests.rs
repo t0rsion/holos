@@ -2,9 +2,10 @@ use std::collections::BTreeMap;
 
 use sha2::{Digest, Sha256};
 
-use crate::program::{ReplayCocycleTerm, ReplayGroup, ReplayPair, ReplayResult, replay_h1};
-use crate::proof::{Graph, ProofEdge};
-use crate::{ProgramProofLimits, ProofLimits, is_persistent_class, verify_persistent_class};
+use super::wire;
+use crate::proof::Graph;
+use crate::replay::{CocycleTerm, ReplayGroup, ReplayPair, ReplayResult, replay_h1};
+use crate::{ProofError, ProofLimits, is_persistent_class, verify_persistent_class};
 
 fn square_artifact() -> Vec<u8> {
     let source = [
@@ -33,15 +34,8 @@ fn replayed_artifact(
     threshold: Option<f64>,
     chain: &[(usize, usize, usize, u32)],
 ) -> Vec<u8> {
-    let graph = Graph::new(
-        vertex_count,
-        &source
-            .iter()
-            .map(|&(u, v, value)| ProofEdge { u, v, value })
-            .collect::<Vec<_>>(),
-    )
-    .unwrap();
-    let replay = replay_h1(&graph, threshold, 5, ProgramProofLimits::default()).unwrap();
+    let graph = Graph::from_triplets(vertex_count, source);
+    let replay = replay_h1(&graph, threshold, 5, ProofLimits::default().into()).unwrap();
     let group = &replay.groups[0];
     let cycle = normalized_square_cycle(group, 5);
 
@@ -72,7 +66,7 @@ struct ArtifactClaim<'a> {
     group_id: [u8; 32],
     class_id: [u8; 32],
     basis_index: usize,
-    basis: &'a [ReplayCocycleTerm],
+    basis: &'a [CocycleTerm],
     pair: &'a ReplayPair,
     cycle: &'a [(usize, usize, u32)],
     chain: &'a [(usize, usize, usize, u32)],
@@ -189,15 +183,8 @@ fn append_square(source: &mut Vec<(usize, usize, f64)>, offset: usize, edge: f64
 
 fn overlapping_replay(threshold: Option<f64>) -> (Vec<(usize, usize, f64)>, ReplayResult) {
     let source = overlapping_square_source();
-    let graph = Graph::new(
-        12,
-        &source
-            .iter()
-            .map(|&(u, v, value)| ProofEdge { u, v, value })
-            .collect::<Vec<_>>(),
-    )
-    .unwrap();
-    let replay = replay_h1(&graph, threshold, 5, ProgramProofLimits::default()).unwrap();
+    let graph = Graph::from_triplets(12, &source);
+    let replay = replay_h1(&graph, threshold, 5, ProofLimits::default().into()).unwrap();
     (source, replay)
 }
 
@@ -283,11 +270,7 @@ fn component_artifact(
     })
 }
 
-fn add_basis_terms(
-    left: &[ReplayCocycleTerm],
-    right: &[ReplayCocycleTerm],
-    modulus: u32,
-) -> Vec<ReplayCocycleTerm> {
+fn add_basis_terms(left: &[CocycleTerm], right: &[CocycleTerm], modulus: u32) -> Vec<CocycleTerm> {
     let mut coefficients = BTreeMap::new();
     for term in left.iter().chain(right) {
         let value = coefficients.entry((term.u, term.v)).or_insert(0u64);
@@ -296,7 +279,7 @@ fn add_basis_terms(
     coefficients
         .into_iter()
         .filter_map(|((u, v), coefficient)| {
-            (coefficient != 0).then_some(ReplayCocycleTerm {
+            (coefficient != 0).then_some(CocycleTerm {
                 u,
                 v,
                 coefficient: coefficient as u32,
@@ -327,7 +310,7 @@ fn independent_group_id(
     interval: crate::proof::ProofBar,
     modulus: u32,
     scale: f64,
-    basis: &[Vec<ReplayCocycleTerm>],
+    basis: &[Vec<CocycleTerm>],
 ) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(b"holos-h1-class-space-v1");
@@ -352,7 +335,7 @@ fn independent_class_id(
     group_id: [u8; 32],
     basis_index: usize,
     scale: f64,
-    terms: &[ReplayCocycleTerm],
+    terms: &[CocycleTerm],
 ) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(b"holos-h1-basis-class-v1");
@@ -414,6 +397,52 @@ fn finite_square_artifact_verifies_its_death_boundary() {
     let checked = verify_persistent_class(&bytes, ProofLimits::default()).unwrap();
     assert!(checked.interval().death.is_finite());
     assert_eq!(checked.bounding_chain().len(), 2);
+}
+
+#[test]
+fn decoder_counts_cocycle_cycle_and_bounding_chain_terms_together() {
+    let bytes = finite_square_artifact();
+    let mut limits = ProofLimits {
+        max_terms: 1 + 4 + 2,
+        ..ProofLimits::default()
+    };
+    wire::decode(&bytes, limits).unwrap();
+    limits.max_terms -= 1;
+    let error = ProofError::new("persistent-class terms exceed their total limit");
+    assert_eq!(wire::decode(&bytes, limits).err(), Some(error));
+}
+
+#[test]
+fn decoder_rejects_negative_zero_in_each_float_field() {
+    let source = [(0, 1, 0.0), (0, 3, 0.0), (1, 2, 0.0), (2, 3, 0.0)];
+    let bytes = replayed_artifact(&source, 4, Some(0.0), &[]);
+    let limits = ProofLimits::default();
+    wire::decode(&bytes, limits).unwrap();
+
+    let edges = 8 + 2 + 1 + 4 + 8 + 8;
+    let threshold = edges + source.len() * 24 + 1;
+    let birth = threshold + 8 + 32 + 32 + 8;
+    let interval_error = "persistent-class interval is not canonical";
+    let scale_error = "persistent-class representative scale is outside its interval";
+    for (offset, message) in [
+        (
+            edges + 16,
+            "persistent-class source edges are not canonical",
+        ),
+        (threshold, "persistent-class threshold is not canonical"),
+        (birth, interval_error),
+        (birth + 8, interval_error),
+        (birth + 16, scale_error),
+    ] {
+        let mut changed = bytes.clone();
+        put_u64_at(&mut changed, offset, (-0.0f64).to_bits());
+        reseal(&mut changed);
+        assert_eq!(
+            wire::decode(&changed, limits).err(),
+            Some(ProofError::new(message)),
+            "offset {offset}"
+        );
+    }
 }
 
 #[test]
@@ -486,7 +515,11 @@ fn resealed_repeated_interval_mixture_is_rejected_by_complete_replay() {
         chain: &[],
     });
     assert_current_digest(&bytes);
-    assert!(verify_persistent_class(&bytes, ProofLimits::default()).is_err());
+    let err = verify_persistent_class(&bytes, ProofLimits::default()).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("group identifier differs from replay")
+    );
 }
 
 #[test]
@@ -497,7 +530,9 @@ fn resealed_other_interval_cocycle_is_rejected_with_recomputed_ids() {
     let other_group = group_with_interval(&replay, 2.0, 4.0);
     let other_index = component_basis_index(other_group, 4);
     let valid = component_artifact(None, 2.0, 4.0, 4);
-    assert!(verify_persistent_class(&valid, ProofLimits::default()).is_ok());
+    let checked = verify_persistent_class(&valid, ProofLimits::default()).unwrap();
+    assert_eq!(checked.space_index(), 1);
+    assert_eq!(checked.interval_multiplicity(), 1);
     let other_cocycle = other_group.basis[other_index].clone();
     let mut basis = group.basis.clone();
     basis[a_index] = other_cocycle.clone();
@@ -521,7 +556,11 @@ fn resealed_other_interval_cocycle_is_rejected_with_recomputed_ids() {
         chain: &[],
     });
     assert_current_digest(&bytes);
-    assert!(verify_persistent_class(&bytes, ProofLimits::default()).is_err());
+    let err = verify_persistent_class(&bytes, ProofLimits::default()).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("group identifier differs from replay")
+    );
 }
 
 #[test]
@@ -554,6 +593,8 @@ fn repeated_interval_pair_is_checked_at_group_level() {
     });
     let checked = verify_persistent_class(&bytes, ProofLimits::default()).unwrap();
     assert_eq!(checked.critical_pair().birth(), c_pair.birth);
+    assert_eq!(checked.space_index(), 0);
+    assert_eq!(checked.interval_multiplicity(), 2);
 }
 
 #[test]
@@ -565,7 +606,7 @@ fn resealed_false_pair_birth_and_death_are_rejected_with_consistent_ids() {
     let a_pair = component_pair(group, 0);
     let cycle = normalized_square_cycle_for_basis(group, basis_index, 0, 5);
     let other_group = group_with_interval(&replay, 2.0, 4.0);
-    let false_birth = component_pair(other_group, 4).clone();
+    let false_birth = *component_pair(other_group, 4);
     let false_death = ReplayPair {
         interval: group.interval,
         birth: a_pair.birth,
@@ -645,6 +686,7 @@ fn essentiality_is_relative_to_the_threshold() {
     let thresholded = component_artifact(Some(2.0), 1.0, f64::INFINITY, 0);
     let checked = verify_persistent_class(&thresholded, ProofLimits::default()).unwrap();
     assert!(checked.interval().death.is_infinite());
+    assert_eq!(checked.interval_multiplicity(), 2);
     assert!(checked.bounding_chain().is_empty());
 
     let unthresholded = component_artifact(None, 1.0, 3.0, 0);
@@ -677,4 +719,208 @@ fn threshold_below_birth_rejects_a_resealed_essential_claim() {
     });
     assert_current_digest(&bytes);
     assert!(verify_persistent_class(&bytes, ProofLimits::default()).is_err());
+}
+
+#[test]
+fn checked_point_source_includes_the_diagonals_above_the_cutoff() {
+    let d = 2.0f64.sqrt();
+    let edges = [
+        (0, 1, 1.0),
+        (0, 2, d),
+        (0, 3, 1.0),
+        (1, 2, 1.0),
+        (1, 3, d),
+        (2, 3, 1.0),
+    ];
+    let bytes = replayed_artifact(&edges, 4, Some(1.0), &[]);
+    let class = verify_persistent_class(&bytes, ProofLimits::default()).unwrap();
+    let points = [0., 0., 1., 0., 1., 1., 0., 1.];
+    assert_eq!(class.check_point_source(&points, 2).unwrap(), d);
+    let rhombus = [0., 0., 1., 0., 1.28, 0.96, 0.28, 0.96];
+    assert!(class.check_point_source(&rhombus, 2).is_err());
+    assert!(class.check_point_source(&points, 0).is_err());
+    assert!(class.check_point_source(&points, 1).is_err());
+    assert!(class.check_point_source(&[f64::NAN; 8], 2).is_err());
+}
+
+#[test]
+fn checked_sparse_source_binds_isolates_labels_and_every_weight() {
+    let class = verify_persistent_class(&square_artifact(), ProofLimits::default()).unwrap();
+    let mut edges = [(2, 3, 1.), (1, 2, 1.), (0, 3, 1.), (1, 0, 1.)];
+    class.check_sparse_source(5, &edges).unwrap();
+    assert!(class.check_sparse_source(4, &edges).is_err());
+    assert!(class.check_sparse_source(5, &edges[..3]).is_err());
+    edges[0].2 = f64::from_bits(1.0f64.to_bits() + 1);
+    assert!(class.check_sparse_source(5, &edges).is_err());
+    edges[0] = (4, 3, 1.);
+    assert!(class.check_sparse_source(5, &edges).is_err());
+}
+
+#[test]
+fn replay_counts_reducers_after_successive_pivot_collisions() {
+    let source = [
+        (0, 1, 0.5),
+        (0, 3, 0.5),
+        (1, 2, 0.5),
+        (2, 3, 0.5),
+        (4, 5, 1.0),
+        (4, 6, 3.0),
+        (4, 7, 3.0),
+        (4, 8, 1.5),
+        (4, 9, 1.0),
+        (5, 7, 1.0),
+        (6, 7, 1.0),
+        (6, 8, 1.0),
+        (8, 9, 2.0),
+    ];
+    let bytes = replayed_artifact(&source, 10, None, &[]);
+    // The four triangles need 12 incidences. The reducers for (4, 6),
+    // (4, 7), (8, 9), and (4, 8) store 3, 3, 2, and 5 terms.
+    let mut limits = ProofLimits {
+        max_terms: 3 + 3 + 2 + 5,
+        ..ProofLimits::default()
+    };
+    let class = verify_persistent_class(&bytes, limits).unwrap();
+    assert_eq!(class.critical_pair().birth(), [0, 1]);
+    limits.max_terms -= 1;
+    let error = verify_persistent_class(&bytes, limits).unwrap_err();
+    assert_eq!(
+        error.message(),
+        "replay change-of-basis terms exceed the limit"
+    );
+}
+
+#[test]
+fn decoder_requires_an_ordered_simple_source_graph() {
+    let original = square_artifact();
+    let second = 8 + 2 + 1 + 4 + 8 + 8 + 24;
+    for (u, v, weight) in [
+        (1, 1, 1.0),
+        (3, 0, 1.0),
+        (0, 1, 1.0),
+        (2, 4, 1.0),
+        (0, 5, 1.0),
+        (0, 3, -1.0),
+        (0, 3, f64::NAN),
+        (0, 3, f64::INFINITY),
+    ] {
+        let mut bytes = original.clone();
+        put_u64_at(&mut bytes, second, u);
+        put_u64_at(&mut bytes, second + 8, v);
+        put_u64_at(&mut bytes, second + 16, weight.to_bits());
+        reseal(&mut bytes);
+        let error = verify_persistent_class(&bytes, ProofLimits::default()).unwrap_err();
+        assert_eq!(
+            error.message(),
+            "persistent-class source edges are not canonical"
+        );
+    }
+}
+
+#[test]
+fn cochain_factor_preserves_sign_and_detects_another_class() {
+    let artifact = component_artifact(None, 1.0, 3.0, 0);
+    let checked = verify_persistent_class(&artifact, ProofLimits::default()).unwrap();
+    let mut terms: Vec<_> = checked
+        .cocycle()
+        .iter()
+        .map(|term| (term.v(), term.u(), i64::from(term.coefficient())))
+        .collect();
+    let factor =
+        |rows: &[(usize, usize, i64)]| checked.restricted_cochain_factor(1.0, rows).unwrap();
+    assert_eq!(factor(&terms), Some(4));
+    // Add a coboundary on the first square. The diagonal is late, and (1, 3) is absent.
+    terms.extend([(0, 1, 2), (0, 3, 2), (0, 2, 1), (1, 3, 1)]);
+    terms.extend([(1, 2, i64::MIN), (2, 1, i64::MIN)]);
+    assert_eq!(factor(&terms), Some(4));
+    terms.push((8, 9, 1));
+    assert_eq!(factor(&terms), None);
+    assert_eq!(factor(&[(0, 1, 1), (1, 0, 1)]), Some(0));
+    assert_eq!(factor(&[]), Some(0));
+}
+
+#[test]
+fn restricted_cochains_check_the_scale_and_all_labels() {
+    let artifact = component_artifact(None, 1.0, 3.0, 0);
+    let checked = verify_persistent_class(&artifact, ProofLimits::default()).unwrap();
+    assert!(
+        checked
+            .restricted_cochain_factor(1.0, &[(4, 4, 0)])
+            .is_err()
+    );
+    assert!(
+        checked
+            .restricted_cochain_factor(1.0, &[(0, 12, 0)])
+            .is_err()
+    );
+    for scale in [
+        f64::from_bits(1.0f64.to_bits() - 1),
+        3.0,
+        f64::INFINITY,
+        f64::NAN,
+    ] {
+        assert!(checked.restricted_cochain_factor(scale, &[]).is_err());
+    }
+}
+
+#[test]
+fn cochain_factor_detects_an_edit_off_the_birth_cycle() {
+    let source = [
+        (0, 1, 1.0),
+        (0, 3, 1.0),
+        (1, 2, 1.0),
+        (2, 3, 1.0),
+        (4, 5, 1.0),
+        (4, 6, 1.0),
+        (5, 6, 1.0),
+    ];
+    let artifact = replayed_artifact(&source, 8, None, &[]);
+    let checked = verify_persistent_class(&artifact, ProofLimits::default()).unwrap();
+    let mut terms: Vec<_> = checked
+        .cocycle()
+        .iter()
+        .map(|t| (t.u(), t.v(), i64::from(t.coefficient())))
+        .collect();
+    assert_eq!(
+        checked.restricted_cochain_factor(1.0, &terms).unwrap(),
+        Some(1)
+    );
+    terms.push((4, 5, 1));
+    assert_eq!(
+        checked.restricted_cochain_factor(1.0, &terms).unwrap(),
+        None
+    );
+}
+
+#[test]
+fn a_second_class_can_vanish_upon_restriction() {
+    let artifact = component_artifact(None, 1.0, 3.0, 0);
+    let checked = verify_persistent_class(&artifact, ProofLimits::default()).unwrap();
+    let other = [(4, 5, 1)];
+    assert_eq!(
+        checked.restricted_cochain_factor(2.0, &other).unwrap(),
+        None
+    );
+    assert_eq!(
+        checked.restricted_cochain_factor(1.0, &other).unwrap(),
+        Some(0)
+    );
+    let mut sum = checked
+        .cocycle()
+        .iter()
+        .map(|term| (term.u(), term.v(), i64::from(term.coefficient())))
+        .collect::<Vec<_>>();
+    sum.extend(other);
+    assert_eq!(
+        checked.restricted_cochain_factor(1.0, &sum).unwrap(),
+        Some(1)
+    );
+    assert_eq!(checked.restricted_cochain_factor(2.0, &sum).unwrap(), None);
+    let tree = [(3, 4, 1), (8, 7, -2)];
+    assert_eq!(
+        checked
+            .restricted_cochain_factor(checked.scale(), &tree)
+            .unwrap(),
+        Some(0)
+    );
 }

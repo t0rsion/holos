@@ -142,7 +142,8 @@ impl PersistentCoordinateArtifact {
         self.coordinate.max_residual
     }
 
-    /// Return the residual divided by the source infinity norm.
+    /// Return the maximum absolute residual divided by the larger of one and
+    /// the infinity norm of the right-hand side of the normal equations.
     pub fn relative_residual(&self) -> f64 {
         self.coordinate.relative_residual
     }

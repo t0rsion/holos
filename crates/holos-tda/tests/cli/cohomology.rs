@@ -24,212 +24,234 @@ fn dimension_generic_cohomology_cli_relates_h2() {
 }
 
 #[test]
-fn kinetic_cli_reports_exact_h2_change() {
-    let mut text = String::new();
-    for u in 0..6 {
-        for v in u + 1..6 {
-            if u / 2 != v / 2 {
-                text.push_str(&format!("{u} {v} 0 0\n"));
-            }
-        }
-    }
-    text.push_str("0 1 2 -2\n");
-    let trajectory = TempFile::new("sphere.kin", &text);
-    let artifact = TempFile::new("sphere.hzz", "");
-    let out = run(&[
-        "kinetic",
-        trajectory.path().to_str().unwrap(),
-        "--vertices",
-        "6",
-        "--start",
-        "0",
-        "--end",
-        "1",
-        "--at",
-        "1",
-        "--homology-dim",
-        "2",
-        "--modulus",
-        "3",
-        "--zigzag",
-        artifact.path().to_str().unwrap(),
-    ]);
-    assert!(out.status.success(), "stderr: {}", stderr(&out));
-    let text = stdout(&out);
-    assert!(text.contains("threshold (0, 1)"), "{text}");
-    assert!(text.contains("rank 1 to 0, relation rank 0"), "{text}");
-    assert!(text.contains("kinetic zigzag with"), "{text}");
-    let bytes = std::fs::read(artifact.path()).unwrap();
-    assert!(is_kinetic_zigzag(&bytes));
-    let checked = verify_kinetic_zigzag(&bytes, ProofLimits::default()).unwrap();
-    assert_eq!(checked.dimension, 2);
-}
-
-#[test]
-fn cohomology_intervention_cli_writes_an_independent_artifact() {
-    let graph = octahedral_sphere_file("intervention_sphere.spr");
-    let artifact = TempFile::new("intervention.hci", "");
-    let out = run(&[
-        "intervene-cohomology",
-        graph.path().to_str().unwrap(),
-        artifact.path().to_str().unwrap(),
+fn cohomology_exports_a_ripser_oriented_cocycle_for_circular() {
+    let graph = TempFile::new(
+        "cohomology_export_cycle.spr",
+        "0 1 1\n0 3 1\n1 2 1\n2 3 1\n",
+    );
+    let cocycle = TempFile::new("cohomology_export_cycle.cocycle", "previous output");
+    let cohomology = run(&[
+        "cohomology",
+        graph.arg(),
         "--format",
         "sparse",
         "--at",
         "1",
         "--homology-dim",
-        "2",
-        "--target",
-        "0",
-        "--candidate",
-        "0",
         "1",
-        "1",
-        "--max-edits",
+        "--modulus",
+        "5",
+        "--cocycle",
+        cocycle.arg(),
+        "--basis",
+        "0",
+    ]);
+    assert!(
+        cohomology.status.success(),
+        "stderr: {}",
+        stderr(&cohomology)
+    );
+    let summary = stdout(&cohomology);
+    assert!(summary.contains("basis 0"), "{summary}");
+    assert!(summary.contains("[2, 3]:1"), "{summary}");
+    assert_eq!(std::fs::read_to_string(cocycle.path()).unwrap(), "3 2 4\n");
+
+    let artifact = TempFile::new("cohomology_export_cycle.hcc", "");
+    let circular = run(&[
+        "circular",
+        graph.arg(),
+        cocycle.arg(),
+        artifact.arg(),
+        "--format",
+        "sparse",
+        "--at",
         "1",
         "--modulus",
         "5",
     ]);
-    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(circular.status.success(), "stderr: {}", stderr(&circular));
     let bytes = std::fs::read(artifact.path()).unwrap();
-    assert!(is_cohomology_intervention(&bytes));
-    let checked = verify_cohomology_intervention(&bytes, ProofLimits::default()).unwrap();
-    assert_eq!(checked.dimension, 2);
-    assert_eq!(checked.edits, 1);
-    assert_eq!(checked.lower_bound_cost, Some(1));
-    assert_eq!(checked.upper_bound_cost, Some(1));
+    assert!(is_circular_coordinate(&bytes));
+    let checked = verify_circular_coordinate(&bytes, CircularProofLimits::default()).unwrap();
+    assert_eq!(checked.coordinates, 1);
 }
 
 #[test]
-fn link_plan_cli_certifies_one_weighted_plan_across_scenarios() {
+fn sparse_cohomology_and_circular_preserve_an_isolated_last_vertex() {
+    let cycle = "0 1 1\n0 3 1\n1 2 1\n2 3 1\n";
+    let isolated = TempFile::new("isolated.spr", cycle);
+    let attached = TempFile::new("attached.spr", &format!("{cycle}0 4 1\n"));
+    let run_pair = |mut args: Vec<&str>| {
+        args.extend(["--format", "sparse", "--vertex-count", "5"]);
+        args.extend(["--at", "1", "--modulus", "5"]);
+        let out = run(&args);
+        assert!(out.status.success(), "{}", stderr(&out));
+        out
+    };
+    for (source, target) in [(&attached, &isolated), (&isolated, &attached)] {
+        let cocycle = TempFile::new("isolated.cocycle", "");
+        let artifact = TempFile::new("isolated.hcc", "");
+        let phases = TempFile::new("isolated.phases", "");
+        let relation = run_pair(vec![
+            "cohomology",
+            source.arg(),
+            target.arg(),
+            "--homology-dim",
+            "1",
+            "--cocycle",
+            cocycle.arg(),
+            "--basis",
+            "0",
+        ]);
+        assert!(stdout(&relation).contains("isomorphism true"));
+        run_pair(vec![
+            "circular",
+            source.arg(),
+            cocycle.arg(),
+            artifact.arg(),
+            "--continue-to",
+            target.arg(),
+            "--continued-phases",
+            phases.arg(),
+        ]);
+        let continued = std::fs::read_to_string(phases.path()).unwrap();
+        assert_eq!(continued.lines().count(), 5);
+        let bytes = std::fs::read(artifact.path()).unwrap();
+        let checked = verify_circular_coordinate(&bytes, CircularProofLimits::default()).unwrap();
+        assert_eq!(checked.edges, 9);
+        assert_eq!(
+            checked.continuation,
+            Some(holos_tda_check::VerifiedCircularContinuationKind::Unique)
+        );
+    }
+}
+
+#[test]
+fn cohomology_rejects_invalid_cocycle_selections_before_writing() {
     let graph = TempFile::new(
-        "link_scenarios.spr",
-        "0 1 1\n1 2 1\n2 3 1\n0 3 1\n4 5 1\n5 6 1\n6 7 1\n4 7 1\n",
+        "cohomology_export_invalid.spr",
+        "0 1 1\n0 3 1\n1 2 1\n2 3 1\n",
     );
-    let artifact = TempFile::new("link_plan.hci", "");
-    let out = run(&[
-        "plan-links",
-        artifact.path().to_str().unwrap(),
-        "--vertices",
-        "8",
-        "--scenario",
-        graph.path().to_str().unwrap(),
-        "--target",
-        "0",
-        "--scenario",
-        graph.path().to_str().unwrap(),
-        "--target",
-        "1",
+    let cocycle = TempFile::new("cohomology_export_invalid.cocycle", "previous output");
+    let output = cocycle.arg();
+    let dim = run(&[
+        "cohomology",
+        graph.arg(),
+        "--format",
+        "sparse",
         "--at",
         "1",
         "--homology-dim",
-        "1",
-        "--candidate",
         "0",
-        "2",
-        "4",
-        "--candidate",
-        "4",
-        "6",
-        "7",
-        "--max-edits",
-        "2",
-        "--modulus",
-        "3",
+        "--cocycle",
+        output,
+        "--basis",
+        "0",
     ]);
-    assert!(out.status.success(), "stderr: {}", stderr(&out));
-    let bytes = std::fs::read(artifact.path()).unwrap();
-    let checked = verify_cohomology_intervention(&bytes, ProofLimits::default()).unwrap();
-    assert_eq!(checked.scenarios, 2);
-    assert_eq!(checked.edits, 2);
-    assert_eq!(checked.total_cost, Some(11));
-    assert_eq!(checked.lower_bound_cost, Some(11));
-    assert_eq!(checked.upper_bound_cost, Some(11));
-    assert_eq!(checked.before_ranks, vec![2, 2]);
-    assert_eq!(checked.after_ranks, vec![0, 0]);
-}
-
-#[test]
-fn synthesis_cli_writes_a_proof_checked_without_search_replay() {
-    let graph = TempFile::new(
-        "synthesis_states.spr",
-        "0 1 1\n1 2 1\n2 3 1\n0 3 1\n4 5 1\n5 6 1\n6 7 1\n4 7 1\n",
-    );
-    let artifact = TempFile::new("synthesis.hsyn", "");
-    let out = run(&[
-        "synthesize",
-        artifact.path().to_str().unwrap(),
-        "--state",
-        graph.path().to_str().unwrap(),
-        "--state",
-        graph.path().to_str().unwrap(),
-        "--vertices",
-        "8",
-        "--at",
-        "1",
-        "--homology-dim",
-        "1",
-        "--max-rank",
-        "0",
-        "--candidate",
-        "0",
-        "2",
-        "4",
-        "--candidate",
-        "4",
-        "6",
-        "7",
-        "--max-edits",
-        "2",
-        "--modulus",
-        "3",
-    ]);
-    assert!(out.status.success(), "stderr: {}", stderr(&out));
-    assert!(stdout(&out).contains("proof topology checks"));
-    let bytes = std::fs::read(artifact.path()).unwrap();
-    assert!(is_synthesis(&bytes));
-    let checked = verify_synthesis(&bytes, ProofLimits::default()).unwrap();
-    assert_eq!(checked.states, 2);
-    assert_eq!(checked.selected, 2);
-    assert_eq!(checked.total_cost, Some(11));
-    assert!(checked.proof_topology_checks < checked.producer_oracle_calls);
-}
-
-#[test]
-fn kinetic_synthesis_cli_covers_the_complete_event_schedule() {
-    let trajectory = TempFile::new(
-        "synthesis.kin",
-        "0 1 1 0\n1 2 1 0\n2 3 1 0\n0 3 1 0\n0 2 2 -1\n",
-    );
-    let artifact = TempFile::new("kinetic_synthesis.hsyn", "");
-    let out = run(&[
-        "synthesize-kinetic",
-        trajectory.path().to_str().unwrap(),
-        artifact.path().to_str().unwrap(),
-        "--vertices",
-        "4",
-        "--start",
-        "0",
-        "--end",
-        "1.5",
-        "--at",
-        "1",
-        "--candidate",
-        "1",
-        "3",
-        "2",
-        "--max-edits",
-        "1",
-        "--modulus",
-        "3",
-    ]);
-    assert!(out.status.success(), "stderr: {}", stderr(&out));
-    assert!(stdout(&out).contains("all-time Rips rank plan"));
-    let bytes = std::fs::read(artifact.path()).unwrap();
-    let checked = verify_synthesis(&bytes, ProofLimits::default()).unwrap();
+    assert!(!dim.status.success());
+    assert!(stderr(&dim).contains("--cocycle requires --homology-dim 1"));
     assert_eq!(
-        checked.status,
-        holos_tda_check::VerifiedSynthesisStatus::Optimal
+        std::fs::read_to_string(cocycle.path()).unwrap(),
+        "previous output"
     );
-    assert_eq!(checked.total_cost, Some(2));
+
+    let range = run(&[
+        "cohomology",
+        graph.arg(),
+        "--format",
+        "sparse",
+        "--at",
+        "1",
+        "--homology-dim",
+        "1",
+        "--modulus",
+        "5",
+        "--cocycle",
+        output,
+        "--basis",
+        "1",
+    ]);
+    assert!(!range.status.success());
+    assert!(stderr(&range).contains("--basis 1 is out of range"));
+    assert_eq!(
+        std::fs::read_to_string(cocycle.path()).unwrap(),
+        "previous output"
+    );
+}
+
+#[test]
+fn cohomology_cocycle_output_cannot_replace_either_graph() {
+    let input = TempFile::new(
+        "cohomology_export_collision_input.spr",
+        "0 1 1\n0 3 1\n1 2 1\n2 3 1\n",
+    );
+    let other = TempFile::new(
+        "cohomology_export_collision_other.spr",
+        "0 1 1\n0 3 1\n1 2 1\n2 3 1\n",
+    );
+    let run_export = |output: &str| {
+        let mut args = vec![
+            "cohomology",
+            input.arg(),
+            other.arg(),
+            "--format",
+            "sparse",
+            "--at",
+            "1",
+            "--homology-dim",
+            "1",
+            "--cocycle",
+            output,
+            "--basis",
+            "0",
+        ];
+        args.extend(["--modulus", "5"]);
+        run(&args)
+    };
+
+    let input_contents = std::fs::read_to_string(input.path()).unwrap();
+    let input_collision = run_export(input.arg());
+    assert!(!input_collision.status.success());
+    assert!(stderr(&input_collision).contains("would overwrite input"));
+    assert_eq!(
+        std::fs::read_to_string(input.path()).unwrap(),
+        input_contents
+    );
+
+    let other_contents = std::fs::read_to_string(other.path()).unwrap();
+    let other_collision = run_export(other.arg());
+    assert!(!other_collision.status.success());
+    assert!(stderr(&other_collision).contains("would overwrite input"));
+    assert_eq!(
+        std::fs::read_to_string(other.path()).unwrap(),
+        other_contents
+    );
+}
+
+#[test]
+fn cohomology_cocycle_export_requires_both_options() {
+    let graph = TempFile::new("cohomology_export_pair.spr", "0 1 1\n0 3 1\n1 2 1\n2 3 1\n");
+    let output = TempFile::new("cohomology_export_pair.cocycle", "");
+    let base = [
+        "cohomology",
+        graph.arg(),
+        "--format",
+        "sparse",
+        "--at",
+        "1",
+        "--homology-dim",
+        "1",
+    ];
+
+    let mut cocycle_args = base.to_vec();
+    cocycle_args.extend(["--cocycle", output.arg()]);
+    let cocycle_only = run(&cocycle_args);
+    assert!(!cocycle_only.status.success());
+    assert!(stderr(&cocycle_only).contains("--basis"));
+
+    let mut basis_args = base.to_vec();
+    basis_args.extend(["--basis", "0"]);
+    let basis_only = run(&basis_args);
+    assert!(!basis_only.status.success());
+    assert!(stderr(&basis_only).contains("--cocycle"));
 }

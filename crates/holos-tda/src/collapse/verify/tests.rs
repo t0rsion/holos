@@ -1,4 +1,4 @@
-mod adaptive;
 mod common;
-mod rounds;
+mod direct;
+mod segments;
 mod serial;

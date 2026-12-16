@@ -1,18 +1,17 @@
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
 use crate::{Error, Result};
 
-/// Bytes one window of a file holds. On a 36 MiB L3 a window this size is
-/// still cache-warm when its parse starts.
-const WINDOW_BYTES: usize = 16 << 20;
+/// Target size for each read buffer. A longer line stays in one window.
+pub(super) const WINDOW_BYTES: usize = 2 << 20;
 
 /// Feed the text of `path` to `on_window`, one window at a time, in file
 /// order. A window ends after a newline or at the end of the file, so no
 /// line spans two windows. `on_window` gets the 1-based number of the
 /// window's first line and the window text, and returns the number of
-/// newlines it saw. With `threads` above one, a second thread reads the
-/// next window while `on_window` parses the current one; at one thread the
-/// reads and the parses alternate.
+/// newlines it saw. With `threads` above one, a second thread can read the
+/// next window of a regular file while `on_window` parses the current one.
 pub(super) fn for_each_window(
     path: &Path,
     threads: usize,
@@ -33,7 +32,9 @@ pub(super) fn for_each_window(
         first_line += on_window(first_line, text)?;
         Ok(())
     };
-    if threads <= 1 {
+    // A single window has no next read to overlap. Pipes have no size
+    // hint and can block a reader thread after a parse error.
+    if threads <= 1 || windows.remaining <= WINDOW_BYTES as u64 {
         let mut buf = Vec::new();
         while windows.next_into(&mut buf).map_err(io_err)? {
             consume(&buf)?;
@@ -80,8 +81,7 @@ pub(super) fn for_each_window(
 /// Append up to `size` bytes of `file` to `buf`, in reads the size of the
 /// space left, and return how many arrived. Fewer than `size` means the end
 /// of the file.
-fn read_up_to(file: &mut std::fs::File, buf: &mut Vec<u8>, size: usize) -> std::io::Result<usize> {
-    use std::io::Read;
+fn read_up_to(file: &mut impl Read, buf: &mut Vec<u8>, size: usize) -> std::io::Result<usize> {
     let start = buf.len();
     buf.resize(start + size, 0);
     let mut filled = start;
@@ -119,24 +119,25 @@ pub(super) fn count_newlines(bytes: &[u8]) -> usize {
 
 /// A file cut into windows that end at newlines.
 pub(super) struct Windows {
-    file: std::fs::File,
+    file: BufReader<std::fs::File>,
     /// Bytes a window holds before it is cut at its last newline.
     size: usize,
-    /// Bytes the file reported it still holds, so a small file gets a
-    /// small buffer instead of a whole window zeroed for it. A file that
-    /// grows past this is still read to its end.
+    /// The number of bytes left according to the file metadata.
     remaining: u64,
-    /// Bytes read past the last newline of the previous window; they start
-    /// the next one.
+    /// Bytes after the last newline start the next window.
     carry: Vec<u8>,
     done: bool,
 }
 
 impl Windows {
     pub(super) fn new(file: std::fs::File, size: usize) -> Self {
-        let remaining = file.metadata().map_or(size as u64, |m| m.len());
+        let remaining = file
+            .metadata()
+            .ok()
+            .filter(std::fs::Metadata::is_file)
+            .map_or(0, |m| m.len());
         Self {
-            file,
+            file: BufReader::with_capacity(size.min(8192), file),
             size,
             remaining,
             carry: Vec::new(),
@@ -152,24 +153,31 @@ impl Windows {
             return Ok(false);
         }
         buf.append(&mut self.carry);
-        // Read one window's worth on top of the carry, and one more each
-        // time no newline appears, which happens only on a line longer than
-        // the window.
         loop {
-            // One byte past the reported length, so a file of exactly that
-            // length ends the read here instead of on an empty read later.
+            // On streams and past a stale length, return each line as it arrives.
+            if self.remaining == 0 {
+                self.file.read_until(b'\n', buf)?;
+                self.done = !buf.ends_with(b"\n");
+                return Ok(!buf.is_empty());
+            }
+            // The carry shares the buffer with the next read.
+            let space = self.size - buf.len() % self.size;
+            // Probe one byte past the reported length to detect EOF or growth.
             let want = usize::try_from(self.remaining.saturating_add(1))
-                .unwrap_or(self.size)
-                .clamp(1, self.size);
+                .unwrap_or(space)
+                .min(space);
+            let start = buf.len();
             let got = read_up_to(&mut self.file, buf, want)?;
             self.remaining = self.remaining.saturating_sub(got as u64);
             if got < want {
                 self.done = true;
                 return Ok(!buf.is_empty());
             }
-            if let Some(pos) = buf.iter().rposition(|&b| b == b'\n') {
-                self.carry.extend_from_slice(&buf[pos + 1..]);
-                buf.truncate(pos + 1);
+            // The carry and any earlier reads contain no newline.
+            if let Some(pos) = buf[start..].iter().rposition(|&b| b == b'\n') {
+                let end = start + pos + 1;
+                self.carry.extend_from_slice(&buf[end..]);
+                buf.truncate(end);
                 return Ok(true);
             }
         }

@@ -8,6 +8,7 @@ mod tests;
 
 use std::fmt;
 
+use crate::wire::WireError;
 use crate::{CircularClassTerm, CircularCoordinate, CohomologyContinuationKind};
 
 const MAGIC: &[u8; 8] = b"HOLOSCC\0";
@@ -30,6 +31,12 @@ impl CircularArtifactError {
     /// Description of the violated artifact rule.
     pub fn message(&self) -> &str {
         &self.message
+    }
+}
+
+impl From<WireError> for CircularArtifactError {
+    fn from(error: WireError) -> Self {
+        Self::new(error.to_string())
     }
 }
 
@@ -69,6 +76,9 @@ struct ArtifactContinuation {
 }
 
 /// Self-contained `HOLOSCC` circular-coordinate artifact.
+///
+/// Constructors check the class, integral lift, divisibility, and harmonic
+/// potential of each coordinate. The artifact omits phases and solver diagnostics.
 #[derive(Debug, Clone)]
 pub struct CircularCoordinateArtifact {
     modulus: u32,

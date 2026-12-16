@@ -6,14 +6,17 @@ computational status fields. The underlying ``HOLOSBP`` bytes can be saved as
 a reproducible claim.
 """
 
+from collections.abc import Mapping
+
 from . import _core
-from ._coerce import _triplets
+from ._coerce import _cutoff, _integer, _real, _triplets
 
 __all__ = [
     "Bipersistence",
     "BipersistenceArtifact",
     "degree_rips_bipersistence",
     "load_bipersistence_artifact",
+    "reopen_bipersistence_artifact",
 ]
 
 
@@ -148,14 +151,7 @@ def _summary(raw):
     }
 
 
-class Bipersistence:
-    """A checked finite degree-Rips H1 module.
-
-    Construct an instance with :func:`degree_rips_bipersistence`. Grades are
-    ``(scale_index, density_index)`` pairs. The density axis addresses the
-    descending ``minimum_degrees`` property.
-    """
-
+class _DegreeRipsGrid:
     def __init__(self, inner):
         self._inner = inner
 
@@ -190,25 +186,47 @@ class Bipersistence:
         """Return all checked horizontal and vertical cover maps."""
         return [_map_record(value) for value in self._inner.cover_maps]
 
+
+def _grade(grade):
+    scale, density = grade
+    return _integer(scale, "scale grade"), _integer(density, "density grade")
+
+
+class Bipersistence(_DegreeRipsGrid):
+    """A checked finite degree-Rips H1 module.
+
+    Build a module with :func:`degree_rips_bipersistence` or reopen saved
+    bytes with :func:`reopen_bipersistence_artifact`. Grades are
+    ``(scale_index, density_index)`` pairs. The density index selects a value from
+    the descending ``minimum_degrees`` list.
+
+    Class terms use the canonical H1 basis at the selected grade. Each term
+    can be a ``(basis_index, coefficient)`` pair or a mapping with those keys,
+    as in ``atlas["base_class"]``.
+    """
+
     def map_rank(self, lower, upper):
         """Return the exact map rank between comparable grades."""
-        return int(self._inner.map_rank(tuple(lower), tuple(upper)))
+        return int(self._inner.map_rank(_grade(lower), _grade(upper)))
 
     def map(self, lower, upper):
-        """Return a canonical matrix for the map between two grades."""
-        return _map_record(self._inner.map(tuple(lower), tuple(upper)))
+        """Return the cohomology restriction from ``upper`` to ``lower``.
+
+        Each column gives the image of an upper basis class in the lower basis.
+        """
+        return _map_record(self._inner.map(_grade(lower), _grade(upper)))
 
     def rectangle_rank(self, lower, upper):
         """Return the generalized rank of a closed parameter rectangle."""
-        return int(self._inner.rectangle_rank(tuple(lower), tuple(upper)))
+        return int(self._inner.rectangle_rank(_grade(lower), _grade(upper)))
 
     def region_rank(self, grades):
         """Return the generalized rank of a connected finite region."""
-        return int(self._inner.region_rank([tuple(grade) for grade in grades]))
+        return int(self._inner.region_rank([_grade(grade) for grade in grades]))
 
     def class_atlas(self, base, class_):
         """Return the exact extension atlas of one nonzero class."""
-        return _atlas_record(self._inner.class_atlas(tuple(base), _normalize_terms(class_)))
+        return _atlas_record(self._inner.class_atlas(_grade(base), _normalize_terms(class_)))
 
     def circular_family(
         self, base, class_, tolerance=1e-10, max_iterations=10_000
@@ -216,25 +234,25 @@ class Bipersistence:
         """Return checked coordinates and status for every class extension."""
         return _family_record(
             self._inner.circular_family(
-                tuple(base),
+                _grade(base),
                 _normalize_terms(class_),
-                float(tolerance),
-                int(max_iterations),
+                _real(tolerance, "tolerance"),
+                _integer(max_iterations, "max_iterations"),
             )
         )
 
     def record_rectangle(self, lower, upper):
         """Add one checked rectangle-rank claim to the artifact."""
-        self._inner.record_rectangle(tuple(lower), tuple(upper))
+        self._inner.record_rectangle(_grade(lower), _grade(upper))
 
     def record_region(self, grades):
         """Add one checked connected-region rank claim to the artifact."""
-        self._inner.record_region([tuple(grade) for grade in grades])
+        self._inner.record_region([_grade(grade) for grade in grades])
 
     def record_class_atlas(self, base, class_):
         """Add one checked class atlas to the artifact."""
         return _atlas_record(
-            self._inner.record_class_atlas(tuple(base), _normalize_terms(class_))
+            self._inner.record_class_atlas(_grade(base), _normalize_terms(class_))
         )
 
     def record_circular_family(
@@ -243,10 +261,10 @@ class Bipersistence:
         """Add checked circular data for a stored class atlas."""
         return _family_record(
             self._inner.record_circular_family(
-                tuple(base),
+                _grade(base),
                 _normalize_terms(class_),
-                float(tolerance),
-                int(max_iterations),
+                _real(tolerance, "tolerance"),
+                _integer(max_iterations, "max_iterations"),
             )
         )
 
@@ -261,11 +279,23 @@ class Bipersistence:
         return _summary(self._inner.artifact_summary)
 
 
-class BipersistenceArtifact:
-    """A decoded, self-contained, and verified ``HOLOSBP`` artifact."""
+class BipersistenceArtifact(_DegreeRipsGrid):
+    """A decoded, self-contained, and verified ``HOLOSBP`` artifact.
 
-    def __init__(self, inner):
-        self._inner = inner
+    A stored grade ``(i, j)`` selects scale ``scales[i]`` and minimum degree
+    ``minimum_degrees[j]``.
+    """
+
+    @property
+    def source(self):
+        """Return the stored graph as ``(n, triplets)``.
+
+        These are the first two arguments to :func:`degree_rips_bipersistence`.
+        The count includes isolated vertices. Each edge appears once as
+        ``(u, v, weight)`` with ``u < v``, in ascending order by ``(u, v)``.
+        The list includes any stored edges above the last scale.
+        """
+        return self._inner.source
 
     @property
     def bytes(self):
@@ -305,13 +335,33 @@ class BipersistenceArtifact:
         """Return stored class-extension atlases."""
         return [_atlas_record(value) for value in self._inner.class_atlases]
 
+    @property
+    def circular_families(self):
+        """Return the recorded families as recomputed during verification.
+
+        Match each family to a class atlas by ``base`` and ``base_class``.
+        Only successful entries include a coordinate.
+        """
+        return [_family_record(value) for value in self._inner.circular_families]
+
     def verify(self):
         """Replay and verify the exact artifact claims."""
         self._inner.verify()
 
 
 def _normalize_terms(class_):
-    return [(int(index), int(coefficient)) for index, coefficient in class_]
+    terms = []
+    for term in class_:
+        if isinstance(term, Mapping):
+            if "basis_index" not in term or "coefficient" not in term:
+                raise ValueError("a class term needs basis_index and coefficient")
+            index, coefficient = term["basis_index"], term["coefficient"]
+        else:
+            index, coefficient = term
+        terms.append(
+            (_integer(index, "basis index"), _integer(coefficient, "class coefficient"))
+        )
+    return terms
 
 
 def degree_rips_bipersistence(
@@ -330,21 +380,33 @@ def degree_rips_bipersistence(
     ``minimum_degrees`` to declare a smaller exact grid. The scale values must
     increase, and the minimum degrees must decrease and end at zero.
     """
+    buf, count = _triplets(triplets)
     inner = _core.degree_rips_bipersistence(
-        int(n),
-        _triplets(triplets),
-        None if threshold is None else float(threshold),
-        int(modulus),
-        scales=(None if scales is None else [float(value) for value in scales]),
+        _integer(n, "n"),
+        buf,
+        count,
+        _cutoff(threshold),
+        _integer(modulus, "modulus"),
+        scales=(None if scales is None else [_real(value, "scale") for value in scales]),
         minimum_degrees=(
             None
             if minimum_degrees is None
-            else [int(value) for value in minimum_degrees]
+            else [_integer(value, "minimum degree") for value in minimum_degrees]
         ),
     )
     return Bipersistence(inner)
 
 
 def load_bipersistence_artifact(data):
-    """Decode and verify canonical ``HOLOSBP`` bytes."""
+    """Verify ``HOLOSBP`` bytes and return the stored claims for inspection."""
     return BipersistenceArtifact(_core.load_bipersistence_artifact(bytes(data)))
+
+
+def reopen_bipersistence_artifact(data):
+    """Verify ``HOLOSBP`` bytes and return a :class:`Bipersistence` for new queries.
+
+    The module keeps all stored claims, including circular families.
+    Queries leave the claims unchanged. The ``record_*`` methods add or
+    replace claims. The ``artifact`` property returns the updated bytes.
+    """
+    return Bipersistence(_core.reopen_bipersistence_artifact(bytes(data)))

@@ -1,5 +1,3 @@
-use sha2::{Digest, Sha256};
-
 use crate::cohomology::Edge;
 use crate::{CircularProofLimits, ProofError, Reader};
 
@@ -7,30 +5,25 @@ use super::model::DecodedPersistentCoordinate;
 
 pub(super) const MAGIC: &[u8; 8] = b"HOLOSPH\0";
 const VERSION: u16 = 1;
-const F64_BITS_CODEC: u8 = 1;
 
 pub(super) fn decode(
     bytes: &[u8],
     limits: CircularProofLimits,
-) -> Result<DecodedPersistentCoordinate, ProofError> {
-    let payload_digest = verify_digest(bytes, limits)?;
-    let payload = &bytes[..bytes.len() - 32];
-    let mut reader = Reader::new(payload);
-    decode_payload(&mut reader, limits, payload_digest)
-}
-
-fn decode_payload(
-    reader: &mut Reader<'_>,
-    limits: CircularProofLimits,
-    payload_digest: [u8; 32],
-) -> Result<DecodedPersistentCoordinate, ProofError> {
-    decode_prefix(reader)?;
-    let tolerance = decode_tolerance(reader, limits.max_tolerance)?;
-    let nested_bytes = decode_nested(reader, limits)?;
-    let (field_multiplier, divisibility) = decode_lift_header(reader)?;
-    let integral = decode_integral(reader, limits)?;
-    let potential = decode_potential_field(reader, limits)?;
-    reject_trailing(reader)?;
+) -> Result<DecodedPersistentCoordinate<'_>, ProofError> {
+    let (mut reader, payload_digest) = Reader::from_envelope(
+        bytes,
+        limits.proof.max_bytes,
+        b"",
+        "persistent-coordinate artifact is truncated or exceeds its byte limit",
+        "persistent-coordinate digest differs from its content",
+    )?;
+    reader.require_header(MAGIC, VERSION, "unsupported persistent-coordinate artifact")?;
+    let tolerance = decode_tolerance(&mut reader, limits.max_tolerance)?;
+    let nested_bytes = decode_nested(&mut reader, limits)?;
+    let (field_multiplier, divisibility) = decode_lift_header(&mut reader)?;
+    let integral = decode_integral(&mut reader, limits)?;
+    let potential = decode_potential_field(&mut reader, limits)?;
+    reader.finish("persistent-coordinate artifact has trailing payload bytes")?;
     Ok(DecodedPersistentCoordinate {
         nested_bytes,
         tolerance,
@@ -48,10 +41,10 @@ fn decode_tolerance(reader: &mut Reader<'_>, maximum: f64) -> Result<f64, ProofE
     Ok(tolerance)
 }
 
-fn decode_nested(
-    reader: &mut Reader<'_>,
+fn decode_nested<'a>(
+    reader: &mut Reader<'a>,
     limits: CircularProofLimits,
-) -> Result<Vec<u8>, ProofError> {
+) -> Result<&'a [u8], ProofError> {
     let count = reader.bounded_usize(
         "persistent-coordinate nested byte count",
         limits.proof.max_bytes,
@@ -63,7 +56,7 @@ fn decode_nested(
             "persistent-coordinate nested class envelope is truncated",
         ));
     }
-    Ok(reader.take(count)?.to_vec())
+    reader.take(count)
 }
 
 fn decode_lift_header(reader: &mut Reader<'_>) -> Result<(u32, u64), ProofError> {
@@ -104,24 +97,6 @@ fn decode_potential_field(
     )?;
     reader.require_bytes(count, 8, "persistent-coordinate potential values")?;
     decode_potential(reader, count)
-}
-
-fn reject_trailing(reader: &Reader<'_>) -> Result<(), ProofError> {
-    if reader.remaining() != 0 {
-        return Err(ProofError::new(
-            "persistent-coordinate artifact has trailing payload bytes",
-        ));
-    }
-    Ok(())
-}
-
-fn decode_prefix(reader: &mut Reader<'_>) -> Result<(), ProofError> {
-    if reader.take(8)? != MAGIC || reader.u16()? != VERSION || reader.u8()? != F64_BITS_CODEC {
-        return Err(ProofError::new(
-            "unsupported persistent-coordinate artifact",
-        ));
-    }
-    Ok(())
 }
 
 fn validate_tolerance(tolerance: f64, maximum: f64) -> Result<(), ProofError> {
@@ -177,23 +152,4 @@ fn decode_potential(reader: &mut Reader<'_>, count: usize) -> Result<Vec<f64>, P
         potential.push(value);
     }
     Ok(potential)
-}
-
-fn verify_digest(bytes: &[u8], limits: CircularProofLimits) -> Result<[u8; 32], ProofError> {
-    if bytes.len() < 32 || bytes.len() > limits.proof.max_bytes {
-        return Err(ProofError::new(
-            "persistent-coordinate artifact is truncated or exceeds its byte limit",
-        ));
-    }
-    let payload_len = bytes.len() - 32;
-    let expected: [u8; 32] = Sha256::digest(&bytes[..payload_len]).into();
-    let digest: [u8; 32] = bytes[payload_len..]
-        .try_into()
-        .expect("32-byte persistent-coordinate digest");
-    if digest != expected {
-        return Err(ProofError::new(
-            "persistent-coordinate digest differs from its content",
-        ));
-    }
-    Ok(digest)
 }

@@ -2,6 +2,7 @@
 
 use sha2::{Digest, Sha256};
 
+use crate::wire::{put_f64, put_u16, put_u32, put_u64, put_usize};
 use crate::{CircularClassTerm, CircularCoordinate, CohomologyContinuationKind};
 
 use super::{
@@ -131,34 +132,5 @@ fn encode_class_terms(
         put_usize(output, term.basis_index, "class basis index")?;
         put_u32(output, term.coefficient);
     }
-    Ok(())
-}
-
-fn put_f64(output: &mut Vec<u8>, value: f64) {
-    put_u64(output, value.to_bits());
-}
-
-fn put_u16(output: &mut Vec<u8>, value: u16) {
-    output.extend_from_slice(&value.to_be_bytes());
-}
-
-fn put_u32(output: &mut Vec<u8>, value: u32) {
-    output.extend_from_slice(&value.to_be_bytes());
-}
-
-fn put_u64(output: &mut Vec<u8>, value: u64) {
-    output.extend_from_slice(&value.to_be_bytes());
-}
-
-fn put_usize(
-    output: &mut Vec<u8>,
-    value: usize,
-    name: &str,
-) -> std::result::Result<(), CircularArtifactError> {
-    put_u64(
-        output,
-        u64::try_from(value)
-            .map_err(|_| CircularArtifactError::new(format!("{name} does not fit u64")))?,
-    );
     Ok(())
 }

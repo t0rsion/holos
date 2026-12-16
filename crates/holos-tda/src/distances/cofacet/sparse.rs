@@ -15,8 +15,7 @@ impl Distances for SparseDistanceMatrix {
         SparseDistanceMatrix::get(self, i, j)
     }
 
-    /// Sparse input has no enclosing radius: absent edges are absent at
-    /// every scale. The default therefore includes all listed edges.
+    /// The sparse default includes every listed edge.
     fn default_threshold(&self) -> f64 {
         f64::INFINITY
     }
@@ -27,15 +26,8 @@ impl Distances for SparseDistanceMatrix {
 
     fn for_each_edge(&self, mut f: impl FnMut(usize, usize, f64)) {
         for i in 0..self.n {
-            let (start, end) = self.span(i);
-            for (&j, &d) in self.indices[start..end]
-                .iter()
-                .zip(&self.values[start..end])
-            {
-                let j = j as usize;
-                if j < i {
-                    f(i, j, d);
-                }
+            for (j, distance) in self.neighbors(i).take_while(|&(j, _)| j < i) {
+                f(i, j, distance);
             }
         }
     }
@@ -80,8 +72,7 @@ impl Distances for SparseDistanceMatrix {
             "cofacet enumeration needs a non-empty simplex"
         );
         let width = verts.len();
-        let indices = &self.indices[..];
-        let values = &self.values[..];
+        let (indices, values) = self.neighbor_storage();
         let mut inline = [(0usize, 0usize); INLINE_VERTS];
         let mut spill: Vec<(usize, usize)>;
         let cursor: &mut [(usize, usize)] = if width <= INLINE_VERTS {

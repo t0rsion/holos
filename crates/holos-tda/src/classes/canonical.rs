@@ -4,6 +4,7 @@ use rustc_hash::FxHashMap;
 use sha2::{Digest, Sha256};
 
 use crate::combinadic::BinomialTable;
+use crate::linear::{SparseVector, inverse_mod, rref};
 use crate::reduce::{RawH1Class, RawH1Term};
 use crate::{Bar, Error, Result, SparseDistanceMatrix};
 
@@ -11,104 +12,130 @@ use super::model::{
     BasisClassId, Cocycle, CocycleTerm, CriticalPair, CriticalSimplex, IntervalGroupId,
     PersistentClass, PersistentClassProvenance, PersistentClassSpace,
 };
-use super::validation::{coefficient, oriented_coefficient, validate_h1_cocycle};
+use super::provenance::{active_graph_digest, source_graph_digest};
+use super::validation::{
+    adjacency, check_triangle_closure, checked_cocycle_terms, coefficient, oriented_coefficient,
+    reject_coboundary,
+};
 
 pub(super) fn canonical_edge(u: usize, v: usize) -> (usize, usize) {
     if u < v { (u, v) } else { (v, u) }
 }
 
-pub(crate) fn canonical_spaces(
+pub(super) fn canonical_spaces(
     matrix: &SparseDistanceMatrix,
     modulus: u32,
-    raw: Vec<RawH1Class>,
+    mut raw: Vec<RawH1Class>,
 ) -> Result<Vec<PersistentClassSpace>> {
-    let table = BinomialTable::new(matrix.len(), 3)?;
-    let mut seeds = Vec::with_capacity(raw.len());
-    for class in raw {
-        let terms = canonical_terms(&table, matrix.len(), modulus, class.scale, &class.terms)?;
-        let cocycle = Cocycle {
-            modulus,
-            scale: class.scale,
-            terms,
-        };
-        validate_h1_cocycle(matrix, &cocycle)?;
-        let critical = CriticalPair {
-            birth: decode_critical(&table, matrix.len(), 1, class.birth),
-            death: class
-                .death
-                .map(|death| decode_critical(&table, matrix.len(), 2, death)),
-        };
-        seeds.push((class.bar, cocycle, critical));
-    }
-    seeds.sort_by(|a, b| {
-        a.0.birth
-            .total_cmp(&b.0.birth)
-            .then(a.0.death.total_cmp(&b.0.death))
-            .then_with(|| critical_pair_order(&a.2, &b.2))
-    });
+    let n = matrix.len();
+    let table = BinomialTable::new(n, 3, modulus)?;
+    let levels = interval_groups(&mut raw);
+    let Some((&largest, _)) = levels.last_key_value() else {
+        return Ok(Vec::new());
+    };
+    let mut active: Vec<_> = matrix
+        .edges()
+        .filter(|&(_, _, value)| value <= f64::from_bits(largest))
+        .collect();
     let mut spaces = Vec::new();
-    let mut start = 0;
-    while start < seeds.len() {
-        let interval = seeds[start].0;
-        let mut end = start + 1;
-        while end < seeds.len() && bar_bits_equal(seeds[end].0, interval) {
-            end += 1;
+    for (bits, groups) in levels.into_iter().rev() {
+        let scale = f64::from_bits(bits);
+        // Decreasing scales remove edges without changing their endpoint order.
+        if bits != largest {
+            active.retain(|&(_, _, value)| value <= scale);
         }
-        let cocycles: Vec<_> = seeds[start..end]
-            .iter()
-            .map(|(_, cocycle, _)| cocycle.clone())
-            .collect();
-        let mut critical_pairs: Vec<_> = seeds[start..end]
-            .iter()
-            .map(|(_, _, critical)| critical.clone())
-            .collect();
-        critical_pairs.sort_by(critical_pair_order);
-        let basis_cocycles = canonical_space_basis(matrix, modulus, &cocycles)?;
-        if basis_cocycles.len() != end - start {
-            return Err(Error::InvalidInput(format!(
-                "H1 interval group has multiplicity {} but class-space rank {}",
-                end - start,
-                basis_cocycles.len()
-            )));
+        let endpoints = || active.iter().map(|&(u, v, _)| (u, v));
+        let adjacency = adjacency(n, endpoints());
+        let forest = spanning_forest(&adjacency);
+        let digest = active_graph_digest(n, scale, || active.iter().copied());
+        for group in groups {
+            let interval = group[0].bar;
+            let mut seeds = Vec::with_capacity(group.len());
+            for class in group {
+                let (cocycle, critical) = decode_seed(&table, n, modulus, scale, class)?;
+                let row = checked_row(matrix, &cocycle, &active, &adjacency, &forest)?;
+                seeds.push((critical, row));
+            }
+            seeds.sort_by(|a, b| critical_pair_order(&a.0, &b.0));
+            let (critical_pairs, rows) = seeds.into_iter().unzip();
+            let cocycles = basis_from_rows(rows, modulus, scale, |edge| {
+                let (u, v, _) = active[edge];
+                (u, v)
+            })?;
+            let (id, basis) = persistent_basis(interval, modulus, cocycles, digest);
+            spaces.push(PersistentClassSpace {
+                id,
+                interval,
+                basis,
+                critical_pairs,
+            });
         }
-        let id = group_id(interval, modulus, &basis_cocycles);
-        let basis = basis_cocycles
-            .into_iter()
-            .enumerate()
-            .map(|(basis_index, cocycle)| {
-                let class_id = basis_class_id(id, basis_index, &cocycle);
-                let provenance = PersistentClassProvenance::new(
-                    matrix,
-                    *class_id.as_bytes(),
-                    interval,
-                    &cocycle,
-                );
-                PersistentClass {
-                    id: class_id,
-                    group_id: id,
-                    basis_index,
-                    interval,
-                    cocycle,
-                    provenance: Some(provenance),
-                }
-            })
-            .collect();
-        spaces.push(PersistentClassSpace {
-            id,
-            interval,
-            basis,
-            critical_pairs,
-        });
-        start = end;
     }
-    spaces.sort_by(|a, b| {
-        a.interval
-            .birth
-            .total_cmp(&b.interval.birth)
-            .then(a.interval.death.total_cmp(&b.interval.death))
-            .then(a.id.cmp(&b.id))
-    });
+    spaces.sort_unstable_by(|a, b| interval_order(a.interval, b.interval));
     Ok(spaces)
+}
+
+fn checked_row(
+    matrix: &SparseDistanceMatrix,
+    cocycle: &Cocycle,
+    active: &[(usize, usize, f64)],
+    adjacency: &[Vec<usize>],
+    forest: &[(usize, usize)],
+) -> Result<SparseVector> {
+    let field = u64::from(cocycle.modulus);
+    let coefficients = checked_cocycle_terms(matrix, cocycle)?;
+    check_triangle_closure(adjacency, active.len(), &coefficients, field)?;
+    let endpoints = active.iter().map(|&(u, v, _)| (u, v));
+    let row = gauge_fixed_row(matrix.len(), endpoints, forest, &coefficients, field);
+    // The forest fixes the potential up to one constant per component.
+    reject_coboundary(row.is_zero())?;
+    Ok(row)
+}
+
+fn interval_order(a: Bar, b: Bar) -> std::cmp::Ordering {
+    a.birth
+        .total_cmp(&b.birth)
+        .then(a.death.total_cmp(&b.death))
+}
+
+fn interval_groups(raw: &mut [RawH1Class]) -> BTreeMap<u64, Vec<&mut [RawH1Class]>> {
+    for class in &mut *raw {
+        // Scalar thresholds accept either zero. Class identifiers hash the scale bits.
+        if class.scale == 0.0 {
+            class.scale = 0.0;
+        }
+    }
+    raw.sort_by(|a, b| interval_order(a.bar, b.bar));
+    let mut levels = BTreeMap::<_, Vec<_>>::new();
+    // Group intervals first so a scale mismatch cannot split one basis.
+    for group in raw.chunk_by_mut(|a, b| bar_bits_equal(a.bar, b.bar)) {
+        levels
+            .entry(group[0].scale.to_bits())
+            .or_default()
+            .push(group);
+    }
+    levels
+}
+
+fn decode_seed(
+    table: &BinomialTable,
+    n: usize,
+    modulus: u32,
+    scale: f64,
+    class: &mut RawH1Class,
+) -> Result<(Cocycle, CriticalPair)> {
+    let raw = std::mem::take(&mut class.terms);
+    let cocycle = Cocycle {
+        modulus,
+        scale: class.scale,
+        terms: canonical_terms(table, n, modulus, class.scale, &raw)?,
+    };
+    check_field_and_scale(&cocycle, modulus, scale)?;
+    let critical = CriticalPair {
+        birth: decode_critical(table, n, 1, class.birth),
+        death: class.death.map(|death| decode_critical(table, n, 2, death)),
+    };
+    Ok((cocycle, critical))
 }
 
 fn decode_critical(
@@ -137,7 +164,7 @@ fn critical_pair_order(a: &CriticalPair, b: &CriticalPair) -> std::cmp::Ordering
         })
 }
 
-fn bar_bits_equal(a: Bar, b: Bar) -> bool {
+pub(super) fn bar_bits_equal(a: Bar, b: Bar) -> bool {
     a.dim == b.dim
         && a.birth.to_bits() == b.birth.to_bits()
         && a.death.to_bits() == b.death.to_bits()
@@ -152,10 +179,8 @@ fn canonical_terms(
 ) -> Result<Vec<CocycleTerm>> {
     let modulus64 = modulus as u64;
     let mut by_edge: FxHashMap<(usize, usize), u64> = FxHashMap::default();
-    let mut vertices = Vec::new();
     for term in raw.iter().filter(|term| term.simplex.diameter <= scale) {
-        table.unrank(term.simplex.index, 1, n, &mut vertices);
-        let edge = (vertices[0], vertices[1]);
+        let edge = table.unrank_edge(term.simplex.index, n);
         let slot = by_edge.entry(edge).or_insert(0);
         *slot = (*slot + term.coefficient) % modulus64;
     }
@@ -190,246 +215,196 @@ pub(super) fn normalize_map(
     Ok(terms)
 }
 
-fn inverse_mod(value: u64, modulus: u64) -> u64 {
-    let mut result = 1u64;
-    let mut base = value;
-    let mut exponent = modulus - 2;
-    while exponent > 0 {
-        if exponent & 1 == 1 {
-            result = result * base % modulus;
-        }
-        base = base * base % modulus;
-        exponent >>= 1;
-    }
-    result
-}
-
-pub(crate) fn canonical_space_basis(
+pub(super) fn canonical_space_basis<'a, C>(
     matrix: &SparseDistanceMatrix,
     modulus: u32,
-    cocycles: &[Cocycle],
-) -> Result<Vec<Cocycle>> {
-    let Some(first) = cocycles.first() else {
+    cocycles: C,
+) -> Result<Vec<Cocycle>>
+where
+    C: IntoIterator<Item = &'a Cocycle>,
+    C::IntoIter: Clone,
+{
+    let cocycles = cocycles.into_iter();
+    let Some(first) = cocycles.clone().next() else {
         return Ok(Vec::new());
     };
-    if cocycles.iter().any(|cocycle| {
-        cocycle.modulus != modulus || cocycle.scale.to_bits() != first.scale.to_bits()
-    }) {
-        return Err(Error::InvalidInput(
-            "class-space cocycles do not share a field and scale".into(),
-        ));
+    for cocycle in cocycles.clone() {
+        check_field_and_scale(cocycle, modulus, first.scale)?;
     }
     let active_edges: Vec<_> = matrix
         .edges()
         .filter(|&(_, _, value)| value <= first.scale)
         .map(|(u, v, _)| (u, v))
         .collect();
-    let edge_index: FxHashMap<_, _> = active_edges
-        .iter()
-        .copied()
-        .enumerate()
-        .map(|(index, edge)| (edge, index))
-        .collect();
-    let mut rows: BTreeMap<usize, BTreeMap<usize, u64>> = BTreeMap::new();
-    for cocycle in cocycles {
-        let mut row = gauge_fixed_row(
-            matrix.len(),
-            &active_edges,
-            &edge_index,
-            cocycle,
-            modulus as u64,
-        )?;
-        for (&pivot, existing) in &rows {
-            if let Some(&coefficient) = row.get(&pivot) {
-                add_scaled_row(
-                    &mut row,
-                    existing,
-                    modulus as u64 - coefficient,
-                    modulus as u64,
-                );
-            }
-        }
-        let Some((&pivot, &coefficient)) = row.first_key_value() else {
-            return Err(Error::InvalidInput(
-                "class-space basis contains a coboundary".into(),
-            ));
-        };
-        let inverse = inverse_mod(coefficient, modulus as u64);
-        scale_row(&mut row, inverse, modulus as u64);
-        for existing in rows.values_mut() {
-            if let Some(&factor) = existing.get(&pivot) {
-                add_scaled_row(existing, &row, modulus as u64 - factor, modulus as u64);
-            }
-        }
-        rows.insert(pivot, row);
+    let rows = gauge_fixed_rows(matrix.len(), &active_edges, cocycles, u64::from(modulus));
+    basis_from_rows(rows, modulus, first.scale, |edge| active_edges[edge])
+}
+
+fn check_field_and_scale(cocycle: &Cocycle, modulus: u32, scale: f64) -> Result<()> {
+    if cocycle.modulus != modulus || cocycle.scale.to_bits() != scale.to_bits() {
+        return Err(Error::InvalidInput(
+            "class-space cocycles do not share a field and scale".into(),
+        ));
     }
-    let basis = rows
-        .into_values()
+    Ok(())
+}
+
+fn basis_from_rows(
+    rows: Vec<SparseVector>,
+    modulus: u32,
+    scale: f64,
+    endpoints: impl Fn(usize) -> (usize, usize),
+) -> Result<Vec<Cocycle>> {
+    let count = rows.len();
+    let basis = rref(rows, u64::from(modulus));
+    if basis.len() != count {
+        return Err(Error::InvalidInput(
+            "class-space basis contains a coboundary".into(),
+        ));
+    }
+    Ok(basis
+        .into_iter()
         .map(|row| Cocycle {
             modulus,
-            scale: first.scale,
+            scale,
             terms: row
+                .0
                 .into_iter()
                 .map(|(edge, coefficient)| {
-                    let (u, v) = active_edges[edge];
-                    CocycleTerm {
-                        u,
-                        v,
-                        coefficient: coefficient as u32,
-                    }
+                    let (u, v) = endpoints(edge);
+                    CocycleTerm { u, v, coefficient }
                 })
                 .collect(),
         })
-        .collect();
-    Ok(basis)
+        .collect())
+}
+
+/// Restrict the cocycles to the ordered edges and set tree coefficients to zero.
+pub(crate) fn gauge_fixed_rows<'a>(
+    vertex_count: usize,
+    edges: &[(usize, usize)],
+    cocycles: impl Iterator<Item = &'a Cocycle>,
+    modulus: u64,
+) -> Vec<SparseVector> {
+    let forest = spanning_forest(&adjacency(vertex_count, edges.iter().copied()));
+    cocycles
+        .map(|cocycle| {
+            let coefficients = cocycle
+                .terms
+                .iter()
+                .map(|term| ((term.u, term.v), term.coefficient as u64))
+                .collect();
+            gauge_fixed_row(
+                vertex_count,
+                edges.iter().copied(),
+                &forest,
+                &coefficients,
+                modulus,
+            )
+        })
+        .collect()
 }
 
 fn gauge_fixed_row(
     vertex_count: usize,
-    active_edges: &[(usize, usize)],
-    edge_index: &FxHashMap<(usize, usize), usize>,
-    cocycle: &Cocycle,
-    modulus: u64,
-) -> Result<BTreeMap<usize, u64>> {
-    let coefficients: FxHashMap<_, _> = cocycle
-        .terms
-        .iter()
-        .map(|term| ((term.u, term.v), term.coefficient as u64))
-        .collect();
-    let adjacency = adjacency_from_edges(vertex_count, active_edges);
-    let potential = gauge_potential(&adjacency, &coefficients, modulus);
-    adjusted_edge_row(active_edges, edge_index, &coefficients, &potential, modulus)
-}
-
-fn adjacency_from_edges(vertex_count: usize, edges: &[(usize, usize)]) -> Vec<Vec<usize>> {
-    let mut adjacency = vec![Vec::new(); vertex_count];
-    for &(u, v) in edges {
-        adjacency[u].push(v);
-        adjacency[v].push(u);
-    }
-    for row in &mut adjacency {
-        row.sort_unstable();
-    }
-    adjacency
-}
-
-fn gauge_potential(
-    adjacency: &[Vec<usize>],
+    active_edges: impl Iterator<Item = (usize, usize)>,
+    forest: &[(usize, usize)],
     coefficients: &FxHashMap<(usize, usize), u64>,
     modulus: u64,
-) -> Vec<Option<u64>> {
+) -> SparseVector {
+    let mut potential = vec![0; vertex_count];
+    for &(u, v) in forest {
+        potential[v] = (potential[u] + oriented_coefficient(coefficients, u, v, modulus)) % modulus;
+    }
+    let mut row = SparseVector::default();
+    for (index, (u, v)) in active_edges.enumerate() {
+        let original = coefficient(coefficients, u, v);
+        let adjusted = (original + potential[u] + modulus - potential[v]) % modulus;
+        row.insert(index, adjusted as u32);
+    }
+    row
+}
+
+fn spanning_forest(adjacency: &[Vec<usize>]) -> Vec<(usize, usize)> {
     let vertex_count = adjacency.len();
-    let mut potential = vec![None; vertex_count];
+    let mut seen = vec![false; vertex_count];
+    let mut forest = Vec::new();
     let mut queue = VecDeque::new();
     for root in 0..vertex_count {
-        if potential[root].is_some() {
+        if seen[root] {
             continue;
         }
-        potential[root] = Some(0u64);
+        seen[root] = true;
         queue.push_back(root);
         while let Some(u) = queue.pop_front() {
-            let base = potential[u].expect("queued vertex has a potential");
             for &v in &adjacency[u] {
-                if potential[v].is_none() {
-                    potential[v] =
-                        Some((base + oriented_coefficient(coefficients, u, v, modulus)) % modulus);
+                if !seen[v] {
+                    seen[v] = true;
+                    forest.push((u, v));
                     queue.push_back(v);
                 }
             }
         }
     }
-    potential
-}
-
-fn adjusted_edge_row(
-    active_edges: &[(usize, usize)],
-    edge_index: &FxHashMap<(usize, usize), usize>,
-    coefficients: &FxHashMap<(usize, usize), u64>,
-    potential: &[Option<u64>],
-    modulus: u64,
-) -> Result<BTreeMap<usize, u64>> {
-    let mut row = BTreeMap::new();
-    for &(u, v) in active_edges {
-        let original = coefficient(coefficients, u, v);
-        let adjusted =
-            (original + potential[u].unwrap_or(0) + modulus - potential[v].unwrap_or(0)) % modulus;
-        if adjusted != 0 {
-            let index = edge_index.get(&(u, v)).copied().ok_or_else(|| {
-                Error::InvalidInput(format!("active edge ({u}, {v}) has no canonical index"))
-            })?;
-            row.insert(index, adjusted);
-        }
-    }
-    Ok(row)
-}
-
-fn scale_row(row: &mut BTreeMap<usize, u64>, factor: u64, modulus: u64) {
-    for value in row.values_mut() {
-        *value = *value * factor % modulus;
-    }
-}
-
-fn add_scaled_row(
-    target: &mut BTreeMap<usize, u64>,
-    source: &BTreeMap<usize, u64>,
-    factor: u64,
-    modulus: u64,
-) {
-    if factor == 0 {
-        return;
-    }
-    for (&index, &value) in source {
-        let next = (target.get(&index).copied().unwrap_or(0) + factor * value) % modulus;
-        if next == 0 {
-            target.remove(&index);
-        } else {
-            target.insert(index, next);
-        }
-    }
+    forest
 }
 
 pub(super) fn recanonicalize_space(
     matrix: &SparseDistanceMatrix,
     space: &mut PersistentClassSpace,
 ) -> Result<()> {
-    let modulus = space
+    let first = space
         .basis
         .first()
-        .map(|class| class.cocycle.modulus)
         .ok_or_else(|| Error::InvalidInput("class space has no basis".into()))?;
-    let cocycles: Vec<_> = space
-        .basis
-        .iter()
-        .map(|class| class.cocycle.clone())
-        .collect();
-    let cocycles = canonical_space_basis(matrix, modulus, &cocycles)?;
-    let id = group_id(space.interval, modulus, &cocycles);
-    space.id = id;
-    space.basis = cocycles
+    let modulus = first.cocycle.modulus;
+    let cocycles = canonical_space_basis(
+        matrix,
+        modulus,
+        space.basis.iter().map(|class| &class.cocycle),
+    )?;
+    let graph_digest = source_graph_digest(matrix, first.cocycle.scale);
+    (space.id, space.basis) = persistent_basis(space.interval, modulus, cocycles, graph_digest);
+    Ok(())
+}
+
+fn persistent_basis(
+    interval: Bar,
+    modulus: u32,
+    cocycles: Vec<Cocycle>,
+    graph_digest: [u8; 32],
+) -> (IntervalGroupId, Vec<PersistentClass>) {
+    let id = group_id(interval, modulus, cocycles.iter());
+    let basis = cocycles
         .into_iter()
         .enumerate()
         .map(|(basis_index, cocycle)| {
             let class_id = basis_class_id(id, basis_index, &cocycle);
-            let provenance = PersistentClassProvenance::new(
-                matrix,
+            let provenance = PersistentClassProvenance::from_parts(
+                graph_digest,
                 *class_id.as_bytes(),
-                space.interval,
-                &cocycle,
+                interval,
+                cocycle.modulus,
+                cocycle.scale,
             );
             PersistentClass {
                 id: class_id,
                 group_id: id,
                 basis_index,
-                interval: space.interval,
+                interval,
                 cocycle,
                 provenance: Some(provenance),
             }
         })
         .collect();
-    Ok(())
+    (id, basis)
 }
 
-pub(crate) fn group_id(interval: Bar, modulus: u32, basis: &[Cocycle]) -> IntervalGroupId {
+pub(super) fn group_id<'a>(
+    interval: Bar,
+    modulus: u32,
+    basis: impl ExactSizeIterator<Item = &'a Cocycle>,
+) -> IntervalGroupId {
     let mut hash = Sha256::new();
     hash.update(b"holos-h1-class-space-v1");
     hash.update((interval.dim as u64).to_be_bytes());
@@ -449,7 +424,7 @@ pub(crate) fn group_id(interval: Bar, modulus: u32, basis: &[Cocycle]) -> Interv
     IntervalGroupId::from_bytes(hash.finalize().into())
 }
 
-pub(crate) fn basis_class_id(
+pub(super) fn basis_class_id(
     group: IntervalGroupId,
     basis_index: usize,
     cocycle: &Cocycle,

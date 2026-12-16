@@ -1,39 +1,20 @@
 use std::collections::{BTreeMap, VecDeque};
 
-use crate::{Error, Result};
-
-fn active_adjacency(vertex_count: usize, edges: &[(usize, usize)]) -> Vec<Vec<usize>> {
-    let mut adjacency = vec![Vec::new(); vertex_count];
-    for &(u, v) in edges {
-        adjacency[u].push(v);
-        adjacency[v].push(u);
-    }
-    for neighbors in &mut adjacency {
-        neighbors.sort_unstable();
-    }
-    adjacency
-}
+use crate::{Error, Result, SparseDistanceMatrix};
 
 pub(super) fn check_integer_triangle_closure(
     vertex_count: usize,
     edges: &[(usize, usize)],
     coefficients: &BTreeMap<(usize, usize), i64>,
 ) -> Result<()> {
-    let adjacency = active_adjacency(vertex_count, edges);
-    for u in 0..vertex_count {
-        for &v in adjacency[u].iter().filter(|&&v| v > u) {
-            for &w in adjacency[v].iter().filter(|&&w| w > v) {
-                if adjacency[u].binary_search(&w).is_ok() {
-                    let boundary = coefficient(coefficients, u, v)
-                        + coefficient(coefficients, v, w)
-                        - coefficient(coefficients, u, w);
-                    if boundary != 0 {
-                        return Err(Error::InvalidInput(format!(
-                            "integral cocycle is not closed on triangle ({u}, {v}, {w})"
-                        )));
-                    }
-                }
-            }
+    let upper = crate::distances::upper_neighbors(vertex_count, edges.iter().copied());
+    for [u, v, w] in crate::distances::triangles(&upper) {
+        let boundary = coefficient(coefficients, u, v) + coefficient(coefficients, v, w)
+            - coefficient(coefficients, u, w);
+        if boundary != 0 {
+            return Err(Error::InvalidInput(format!(
+                "integral cocycle is not closed on triangle ({u}, {v}, {w})"
+            )));
         }
     }
     Ok(())
@@ -48,23 +29,25 @@ pub(super) fn coefficient(coefficients: &BTreeMap<(usize, usize), i64>, u: usize
 }
 
 pub(super) fn integral_divisibility(
-    vertex_count: usize,
+    graph: &SparseDistanceMatrix,
+    scale: f64,
     edges: &[(usize, usize)],
     coefficients: &BTreeMap<(usize, usize), i64>,
-) -> Result<u64> {
-    let adjacency = active_adjacency(vertex_count, edges);
-    let mut potential = vec![None; vertex_count];
+) -> Result<(u64, Vec<usize>)> {
+    let mut potential = vec![None; graph.len()];
+    let mut roots = Vec::new();
     let mut queue = VecDeque::new();
-    for root in 0..vertex_count {
+    for root in 0..graph.len() {
         if potential[root].is_some() {
             continue;
         }
         potential[root] = Some(0i64);
+        roots.push(root);
         queue.push_back(root);
         while let Some(u) = queue.pop_front() {
             let base = potential[u].expect("queued vertex has a potential");
-            for &v in &adjacency[u] {
-                if potential[v].is_none() {
+            for (v, distance) in graph.neighbors(u) {
+                if distance <= scale && potential[v].is_none() {
                     potential[v] = Some(
                         base.checked_sub(coefficient(coefficients, u, v))
                             .ok_or_else(|| {
@@ -76,6 +59,15 @@ pub(super) fn integral_divisibility(
             }
         }
     }
+    let divisor = period_gcd(edges, coefficients, &potential)?;
+    Ok((divisor, roots))
+}
+
+fn period_gcd(
+    edges: &[(usize, usize)],
+    coefficients: &BTreeMap<(usize, usize), i64>,
+    potential: &[Option<i64>],
+) -> Result<u64> {
     let mut divisor = 0u64;
     for &(u, v) in edges {
         let adjusted = coefficient(coefficients, u, v)
@@ -104,15 +96,15 @@ pub(super) fn harmonic_potential(
     vertex_count: usize,
     edges: &[(usize, usize)],
     coefficients: &BTreeMap<(usize, usize), i64>,
+    roots: &[usize],
     tolerance: f64,
     max_iterations: usize,
 ) -> Result<HarmonicSolve> {
-    let adjacency = active_adjacency(vertex_count, edges);
-    let roots = component_roots(&adjacency);
-    let right = harmonic_rhs(vertex_count, edges, coefficients, &roots);
+    let right = harmonic_rhs(vertex_count, edges, coefficients, roots);
     let residual_scale = max_abs(&right).max(1.0);
     let mut potential = vec![0.0; vertex_count];
-    let mut residual = right.clone();
+    let mut applied = vec![0.0; vertex_count];
+    let mut residual = right;
     let mut direction = residual.clone();
     let mut squared = dot(&residual, &residual);
     let mut iterations = 0usize;
@@ -121,14 +113,14 @@ pub(super) fn harmonic_potential(
             &mut potential,
             &mut residual,
             &mut direction,
+            &mut applied,
             &mut squared,
             edges,
-            &roots,
+            roots,
         )?;
         iterations += 1;
     }
-    let (energy, checked_residual) = harmonic_claim(edges, coefficients, &potential, &roots);
-    let max_residual = max_abs(&checked_residual);
+    let (energy, max_residual) = harmonic_claim(edges, coefficients, &potential, roots);
     let relative_residual = max_residual / residual_scale;
     if !energy.is_finite() || relative_residual > tolerance {
         return Err(Error::InvalidInput(format!(
@@ -166,12 +158,13 @@ fn conjugate_gradient_step(
     potential: &mut [f64],
     residual: &mut [f64],
     direction: &mut [f64],
+    applied: &mut [f64],
     squared: &mut f64,
     edges: &[(usize, usize)],
     roots: &[usize],
 ) -> Result<()> {
-    let applied = laplacian(direction, edges, roots);
-    let denominator = dot(direction, &applied);
+    laplacian(direction, edges, roots, applied);
+    let denominator = dot(direction, applied);
     if !denominator.is_finite() || denominator <= 0.0 {
         return Err(Error::InvalidInput(
             "circular harmonic solve lost positive definiteness".into(),
@@ -200,31 +193,8 @@ fn conjugate_gradient_step(
     Ok(())
 }
 
-fn component_roots(adjacency: &[Vec<usize>]) -> Vec<usize> {
-    let mut seen = vec![false; adjacency.len()];
-    let mut roots = Vec::new();
-    let mut queue = VecDeque::new();
-    for root in 0..adjacency.len() {
-        if seen[root] {
-            continue;
-        }
-        roots.push(root);
-        seen[root] = true;
-        queue.push_back(root);
-        while let Some(vertex) = queue.pop_front() {
-            for &neighbor in &adjacency[vertex] {
-                if !seen[neighbor] {
-                    seen[neighbor] = true;
-                    queue.push_back(neighbor);
-                }
-            }
-        }
-    }
-    roots
-}
-
-fn laplacian(values: &[f64], edges: &[(usize, usize)], roots: &[usize]) -> Vec<f64> {
-    let mut output = vec![0.0; values.len()];
+fn laplacian(values: &[f64], edges: &[(usize, usize)], roots: &[usize], output: &mut [f64]) {
+    output.fill(0.0);
     for &(u, v) in edges {
         let difference = values[u] - values[v];
         output[u] += difference;
@@ -233,7 +203,34 @@ fn laplacian(values: &[f64], edges: &[(usize, usize)], roots: &[usize]) -> Vec<f
     for &root in roots {
         output[root] = 0.0;
     }
-    output
+}
+
+pub(super) fn validate_potential(
+    edges: &[(usize, usize)],
+    coefficients: &BTreeMap<(usize, usize), i64>,
+    roots: &[usize],
+    potential: &[f64],
+    tolerance: f64,
+) -> Result<()> {
+    if potential.iter().any(|value| !value.is_finite()) {
+        return Err(Error::InvalidInput(
+            "circular potential must be finite".into(),
+        ));
+    }
+    if roots.iter().any(|&root| potential[root].to_bits() != 0) {
+        return Err(Error::InvalidInput(
+            "circular potential must be positive zero at each component root".into(),
+        ));
+    }
+    let scale = max_abs(&harmonic_rhs(potential.len(), edges, coefficients, roots)).max(1.0);
+    let (energy, max_residual) = harmonic_claim(edges, coefficients, potential, roots);
+    let relative = max_residual / scale;
+    if !energy.is_finite() || !relative.is_finite() || relative > tolerance {
+        return Err(Error::InvalidInput(
+            "circular potential fails the harmonic residual check".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn harmonic_claim(
@@ -241,7 +238,7 @@ fn harmonic_claim(
     coefficients: &BTreeMap<(usize, usize), i64>,
     potential: &[f64],
     roots: &[usize],
-) -> (f64, Vec<f64>) {
+) -> (f64, f64) {
     let mut energy = 0.0;
     let mut residual = vec![0.0; potential.len()];
     for &(u, v) in edges {
@@ -253,7 +250,7 @@ fn harmonic_claim(
     for &root in roots {
         residual[root] = 0.0;
     }
-    (energy, residual)
+    (energy, max_abs(&residual))
 }
 
 fn dot(a: &[f64], b: &[f64]) -> f64 {

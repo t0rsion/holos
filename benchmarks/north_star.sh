@@ -1010,6 +1010,10 @@ time_pass() {
                 } >>"$RESULTS"
                 return 1
             fi
+            if [[ "$(compare_diagrams "$ref" "$out")" != yes ]]; then
+                echo "VOID: $label disagrees with the h3 reference on repetition $((r + 1))" >>"$RESULTS"
+                return 1
+            fi
             wall="$(field wall_s "$stats")"
             echo "$wall" >>"$DATA/ns_walls_${id}_${pass}_${label}_t${threads}.txt"
             rss="$(rss_kb "$stats")"

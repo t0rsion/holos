@@ -369,24 +369,24 @@ while IFS=$'\t' read -r id family n coord_dim max_dim tau modulus threads seed; 
         continue
     fi
 
-    # A timed run that exits nonzero voids the entry too. Without the guard,
+    # A failed or inconsistent timed run voids the entry. Without the guard,
     # errexit would end the whole run on one bad mode.
-    if ! stats1="$(measure_repeat "$out1" "$err1" "$REPS" "${mode1[@]}")"; then
+    if ! stats1="$(measure_repeat "$out1.timed" "$err1" "$REPS" "$out1" "${mode1[@]}")"; then
         failed="mode1"
-    elif ! stats2="$(measure_repeat "$out2" "$err2" "$REPS" "${mode2[@]}")"; then
+    elif ! stats2="$(measure_repeat "$out2.timed" "$err2" "$REPS" "$out1" "${mode2[@]}")"; then
         failed="mode2"
-    elif ! stats3="$(measure_repeat "$out3" "$err3" "$REPS" "${mode3[@]}")"; then
+    elif ! stats3="$(measure_repeat "$out3.timed" "$err3" "$REPS" "$out1" "${mode3[@]}")"; then
         failed="mode3"
     fi
     if [[ -n "$failed" ]]; then
         ANY_MISMATCH=1
         {
-            echo "VOID: $failed exited nonzero during the timed runs; this entry is void"
+            echo "VOID: $failed failed or disagreed during the timed runs"
             echo
         } >>"$RESULTS"
         echo "| $id | $family | $n | $coord_dim | $max_dim | $tau | $modulus | $threads | $density | $mean_degree | $max_degree | $isolated | $edges_in | $kept | $removed | $passes | VOID |" >>"$CFG_ROWS"
         echo "| $id | void | void | void | void | void | void | void | void | void | void | void | no |" >>"$TIME_ROWS"
-        echo "id=$id VOID ($failed exited nonzero during the timed runs)" >&2
+        echo "id=$id VOID ($failed failed or disagreed during the timed runs)" >&2
         continue
     fi
 

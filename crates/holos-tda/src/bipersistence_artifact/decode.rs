@@ -1,7 +1,7 @@
 use crate::{
-    BipersistenceMap, BipersistenceNode, BipersistenceRectangle, BipersistenceRegion,
-    BipersistenceTerm, ClassExtension, ClassExtensionKind, ClassExtensionRegion,
-    CohomologyClassAtlas, Error, Result,
+    BipersistenceMap, BipersistenceModule, BipersistenceNode, BipersistenceRectangle,
+    BipersistenceRegion, BipersistenceTerm, CircularCoordinateFamily, ClassExtension,
+    ClassExtensionKind, ClassExtensionRegion, CohomologyClassAtlas, Error, Result,
 };
 
 use super::super::model::{
@@ -12,7 +12,7 @@ use super::super::{
     BipersistenceArtifactLimits, BipersistenceRectangleClaim, BipersistenceRegionClaim,
 };
 use super::super::{F64_BITS_CODEC, MAGIC, VERSION};
-use super::reader::Reader;
+use crate::wire::{Reader, WireError};
 
 struct DecodedHeader {
     vertex_count: usize,
@@ -32,21 +32,19 @@ struct DecodedClaims {
     circular_families: Vec<ArtifactCircularFamily>,
 }
 
-pub(super) fn decode_artifact(
+pub(super) fn decode_artifact<T>(
     bytes: &[u8],
     limits: BipersistenceArtifactLimits,
-) -> Result<BipersistenceArtifact> {
+    families: Option<&mut Vec<CircularCoordinateFamily>>,
+    retain: impl FnOnce(BipersistenceModule) -> T,
+) -> Result<(BipersistenceArtifact, T)> {
     validate_byte_limit(bytes, limits)?;
     let mut reader = Reader::new(bytes);
     validate_format(&mut reader)?;
     let header = decode_header(&mut reader, limits)?;
     let claims = decode_claims(&mut reader, limits)?;
     let digest = reader.array32()?;
-    if reader.remaining() != 0 {
-        return Err(Error::InvalidInput(
-            "trailing bytes follow the bipersistence artifact".into(),
-        ));
-    }
+    reader.finish()?;
     let artifact = BipersistenceArtifact {
         vertex_count: header.vertex_count,
         edges: header.edges,
@@ -62,13 +60,14 @@ pub(super) fn decode_artifact(
         circular_families: claims.circular_families,
         digest,
     };
-    artifact.verify(limits)?;
-    if artifact.encode_after_verification(limits)? != bytes {
+    let payload = &bytes[..bytes.len() - digest.len()];
+    let (canonical, retained) = artifact.verified_payload(limits, families, retain)?;
+    if canonical != payload {
         return Err(Error::InvalidInput(
             "bipersistence artifact encoding is not canonical".into(),
         ));
     }
-    Ok(artifact)
+    Ok((artifact, retained))
 }
 
 fn validate_byte_limit(bytes: &[u8], limits: BipersistenceArtifactLimits) -> Result<()> {
@@ -99,10 +98,17 @@ fn decode_header(
     let edges = decode_edges(reader, edge_count)?;
     let threshold_bits = reader.u64()?;
     let modulus = reader.u32()?;
-    let scale_bits = reader.u64s("scale count", limits.bifiltration.max_scales)?;
-    let minimum_degrees = reader.usizes(
+    let scale_bits = decode_list(
+        reader,
+        "scale count",
+        limits.bifiltration.max_scales,
+        |reader| reader.u64(),
+    )?;
+    let minimum_degrees = decode_list(
+        reader,
         "density-level count",
         limits.bifiltration.max_density_levels,
+        |reader| reader.usize(),
     )?;
     Ok(DecodedHeader {
         vertex_count,
@@ -112,6 +118,17 @@ fn decode_header(
         scale_bits,
         minimum_degrees,
     })
+}
+
+fn decode_list<T>(
+    reader: &mut Reader<'_>,
+    label: &'static str,
+    maximum: usize,
+    read: impl Fn(&mut Reader<'_>) -> std::result::Result<T, WireError>,
+) -> Result<Vec<T>> {
+    let count = reader.bounded_usize(label, maximum)?;
+    let values: std::result::Result<Vec<T>, WireError> = (0..count).map(|_| read(reader)).collect();
+    Ok(values?)
 }
 
 fn decode_edges(reader: &mut Reader<'_>, count: usize) -> Result<Vec<ArtifactEdge>> {

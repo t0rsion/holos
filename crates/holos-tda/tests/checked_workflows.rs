@@ -2,14 +2,11 @@
 
 use holos_tda::{
     Bigrade, BipersistenceArtifact, BipersistenceArtifactLimits, BipersistenceRectangle,
-    CertificateLimits, CircularCoordinateArtifact, DegreeRipsBifiltration, DegreeRipsParams,
-    ProgramArtifact, ProgramTraceArtifact, RipsParams, SparseDistanceMatrix,
-    circular_coordinate_for_class, rips_persistence_with_classes_sparse,
+    CircularCoordinateArtifact, DegreeRipsBifiltration, DegreeRipsParams, RipsParams,
+    SparseDistanceMatrix, circular_coordinate_for_class, rips_persistence_with_classes_sparse,
 };
 use holos_tda_check::{
-    BipersistenceProofLimits, CircularProofLimits, ProgramGraph, ProgramProofLimits,
-    ProgramTraceProofLimits, verify_bipersistence, verify_circular_coordinate, verify_program,
-    verify_program_trace,
+    BipersistenceProofLimits, CircularProofLimits, verify_bipersistence, verify_circular_coordinate,
 };
 
 fn cycle_with_isolated_vertex(edge: f64) -> SparseDistanceMatrix {
@@ -74,36 +71,4 @@ fn bipersistence_bytes_cross_the_independent_checker_boundary() {
     assert_eq!(checked.vertices, graph.len());
     assert_eq!(checked.nodes, module.nodes().len());
     assert_eq!(checked.rectangles, 1);
-}
-
-#[test]
-fn program_bytes_require_the_full_source_vertex_set() {
-    let graph = cycle_with_isolated_vertex(1.0);
-    let params = RipsParams::new(1).with_modulus(47).with_threshold(2.0);
-    let artifact = ProgramArtifact::build(&graph, &params, CertificateLimits::default()).unwrap();
-    let bytes = artifact.encode().unwrap();
-
-    let source = ProgramGraph::parse_text(b"5\n0 1 1\n1 2 1\n2 3 1\n0 3 1\n").unwrap();
-    assert_eq!(source.vertex_count(), graph.len());
-    let checked = verify_program(&bytes, &source, ProgramProofLimits::default()).unwrap();
-    assert_eq!(checked.vertices, 5);
-
-    let inferred_source = ProgramGraph::parse_text(b"0 1 1\n1 2 1\n2 3 1\n0 3 1\n").unwrap();
-    assert_eq!(inferred_source.vertex_count(), 4);
-    assert!(verify_program(&bytes, &inferred_source, ProgramProofLimits::default()).is_err());
-}
-
-#[test]
-fn trace_bytes_are_self_contained_for_the_independent_checker() {
-    let initial = cycle_with_isolated_vertex(1.0);
-    let updated = cycle_with_isolated_vertex(1.1);
-    let params = RipsParams::new(1).with_modulus(47).with_threshold(2.0);
-    let trace =
-        ProgramTraceArtifact::build(&initial, &[updated], &params, CertificateLimits::default())
-            .unwrap();
-    let bytes = trace.encode().unwrap();
-
-    let checked = verify_program_trace(&bytes, ProgramTraceProofLimits::default()).unwrap();
-    assert_eq!(checked.vertices, 5);
-    assert_eq!(checked.steps, 1);
 }

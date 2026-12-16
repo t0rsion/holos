@@ -4,6 +4,7 @@ use crate::{Diagram, Error, Result};
 
 /// Diagram serialization format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
 pub enum OutputFormat {
     /// Mirrors ripser's stdout: per-dimension headers, ` [birth,death)` lines,
     /// empty death for essential classes.

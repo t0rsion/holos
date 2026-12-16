@@ -1,12 +1,9 @@
 pub(crate) use holos_tda::collapse::verify::{verify_dense, verify_sparse};
-pub(crate) use holos_tda::collapse::{
-    CollapsedRips, RemovalStep, collapse_dense, collapse_dense_rounds_parallel, collapse_sparse,
-    collapse_sparse_rounds_parallel,
-};
+pub(crate) use holos_tda::collapse::{CollapsedRips, RemovalStep, collapse_dense, collapse_sparse};
 pub(crate) use holos_tda::oracle::rips_persistence_oracle_mod;
 pub(crate) use holos_tda::{
-    Bar, CollapseSchedule, Diagram, DistanceMatrix, RipsParams, SparseDistanceMatrix,
-    rips_persistence, rips_persistence_sparse,
+    Bar, Diagram, DistanceMatrix, RipsParams, SparseDistanceMatrix, rips_persistence,
+    rips_persistence_sparse,
 };
 
 pub(crate) const MODULI: [u32; 3] = [2, 3, 5];

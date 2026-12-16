@@ -1,6 +1,6 @@
 [package]
 name = "holos-tda-py"
-version = "0.9.0"
+version = "0.10.0"
 edition = "2024"
 rust-version = "1.85"
 publish = false
@@ -16,6 +16,8 @@ crate-type = ["cdylib"]
 
 [dependencies]
 pyo3 = { version = "0.29", features = ["abi3-py39", "extension-module"] }
+rayon = "1"
 # Separate crate directories prevent sdist vendoring from overwriting
 # this crate's README and license files.
-holos-tda = { path = "../holos-tda" }
+holos-tda = { path = "../holos-tda", features = ["cli"] }
+holos-tda-check = { path = "../holos-tda-check" }

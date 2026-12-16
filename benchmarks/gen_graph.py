@@ -9,17 +9,17 @@ benchmark reads that line for the threshold and the graph shape.
 
 These graphs are the sparse-only half of the engineering corpus. A point
 cloud always has a dense distance matrix behind it; a graph here need not.
-Absent edges are +inf. The input can be disconnected. The weights of the
-synthetic generators satisfy no triangle inequality.
+Absent edges are +inf. The input can be disconnected. Synthetic weights
+need not satisfy the triangle inequality.
 
 Generators, each with its own meaning for PARAM:
   knn        PARAM = k. Uniform points in the unit cube, in three
              dimensions. Every vertex keeps its k nearest neighbors, and
              the edge set is the union of the two directions, so degrees
              run above k. Weights are Euclidean distances
-  powerlaw   PARAM = m. Preferential attachment: each new vertex draws m
-             distinct partners with probability proportional to degree.
-             Degrees are heavy-tailed
+  powerlaw   PARAM = m. Each new vertex draws m distinct partners from a
+             weighted list. For the first m+1 vertices the weight is degree
+             plus one. For every other vertex the weight is its degree.
   block      PARAM = b. b planted blocks of geometrically decreasing size.
              Each vertex draws IN_DEGREE partners inside its block, and one
              vertex in CROSS_EVERY draws one partner outside it. Within-block
@@ -28,18 +28,16 @@ Generators, each with its own meaning for PARAM:
              in ISOLATE_EVERY. There is no cycle, so the complex is a graph
              and every bar lives in dimension 0
   nonmetric  PARAM = d. Each vertex draws d partners uniformly and each
-             edge draws its weight independently, so the triangle
-             inequality fails everywhere. One vertex in ISOLATE_EVERY takes
-             no edge
+             edge draws its weight independently. One vertex in
+             ISOLATE_EVERY takes no edge
 
 Weights of every generator except knn come from a ladder of
 WEIGHT_LEVELS exact binary fractions, so equal weights are common and the
-threshold can land exactly on a realised value.
+threshold can land exactly on an observed value.
 
 The threshold is T = TAU * (the largest weight the generator drew). Edges
 above T are left out of the file, as densify_to_sparse.py does for a cloud.
-TAU = 1.0 keeps every edge and puts T exactly on a realised weight, which
-is the threshold-boundary tie case.
+TAU = 1.0 keeps every edge and sets T to the largest edge weight.
 
 The sparse reader takes the point count from the largest index it sees, so
 a trailing vertex with no edge would shrink the graph and drop an essential
@@ -65,7 +63,7 @@ LOW_BAND = 0.25
 
 
 def ladder(rng, lo=0.0, hi=1.0):
-    """One weight from the exact ladder, inside the band [lo, hi)."""
+    """One weight from the exact ladder, inside the band (lo, hi]."""
     span = hi - lo
     return lo + span * (1 + rng.randrange(WEIGHT_LEVELS)) / WEIGHT_LEVELS
 
@@ -89,8 +87,6 @@ def knn(rng, n, k):
 def powerlaw(rng, n, m):
     if m < 1 or m >= n:
         sys.exit(f"powerlaw needs 1 <= PARAM < N, got {m}")
-    # The repeated-endpoint list makes attachment proportional to degree
-    # without a scan over the degrees.
     targets = list(range(m + 1))
     edges = {}
     for v in range(m + 1, n):

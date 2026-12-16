@@ -1,8 +1,8 @@
 use std::fmt;
 
-use super::super::{CollapseCertificate, CollapseCompleteness, CollapseObjective, CollapsedRips};
-use super::primitives::Reader;
+use super::super::{CollapseCertificate, CollapsedRips};
 use crate::SparseDistanceMatrix;
+use crate::wire::{Reader, WireError};
 
 /// Failure while constructing, encoding, or decoding a collapse artifact.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,6 +20,12 @@ impl ArtifactError {
     /// Description of the violated envelope rule.
     pub fn message(&self) -> &str {
         &self.message
+    }
+}
+
+impl From<WireError> for ArtifactError {
+    fn from(error: WireError) -> Self {
+        Self::new(error.to_string())
     }
 }
 
@@ -70,18 +76,6 @@ pub struct CollapseArtifact {
 
 pub(super) struct ArtifactMetadata {
     pub(super) algorithm_version: u32,
-    pub(super) objective: Option<CollapseObjective>,
-    pub(super) completeness: CollapseCompleteness,
-    pub(super) requested_threshold: Option<f64>,
-    pub(super) terminal_level: f64,
-    pub(super) work_limit: Option<u64>,
-    pub(super) work_used: u64,
-}
-
-pub(super) struct ArtifactMetadataPrefix {
-    pub(super) algorithm_version: u32,
-    pub(super) objective: Option<CollapseObjective>,
-    pub(super) completeness: CollapseCompleteness,
     pub(super) requested_threshold: Option<f64>,
     pub(super) terminal_level: f64,
 }
@@ -102,8 +96,6 @@ pub(super) struct ArtifactHeader {
 
 pub(super) struct ArtifactTail {
     pub(super) counts: ArtifactCounts,
-    pub(super) work_limit: Option<u64>,
-    pub(super) work_used: u64,
     pub(super) input_digest: [u8; 32],
     pub(super) output_digest: [u8; 32],
 }
@@ -126,9 +118,17 @@ impl PartialEq for CollapseArtifact {
 impl CollapseArtifact {
     /// Build an artifact from a collapse result.
     ///
+    /// The output graph must have the vertex count in the certificate.
     /// The certificate steps and output graph must reconstruct the declared
     /// input edge set without duplicates.
     pub fn from_result(result: &CollapsedRips) -> Result<Self, ArtifactError> {
+        let vertices = result.certificate.vertex_count();
+        if result.matrix.len() != vertices {
+            return Err(ArtifactError::new(format!(
+                "certificate records {vertices} vertices, graph has {}",
+                result.matrix.len()
+            )));
+        }
         let output = super::validation::canonical_output(&result.matrix)?;
         if output.len() != result.certificate.output_edge_count() {
             return Err(ArtifactError::new(format!(
@@ -141,14 +141,8 @@ impl CollapseArtifact {
         Ok(Self {
             matrix: result.matrix.clone(),
             certificate: result.certificate.clone(),
-            input_digest: super::primitives::graph_digest(
-                result.certificate.vertex_count(),
-                &input,
-            ),
-            output_digest: super::primitives::graph_digest(
-                result.certificate.vertex_count(),
-                &output,
-            ),
+            input_digest: super::primitives::graph_digest(vertices, &input),
+            output_digest: super::primitives::graph_digest(vertices, &output),
         })
     }
 
@@ -172,7 +166,7 @@ impl CollapseArtifact {
         self.output_digest
     }
 
-    /// Encode the canonical wire version 1 envelope.
+    /// Encode the canonical wire version 2 envelope.
     pub fn encode(&self) -> Result<Vec<u8>, ArtifactError> {
         let output = super::validation::canonical_output(&self.matrix)?;
         super::validation::validate_stored_bindings(self, &output)?;
@@ -192,7 +186,7 @@ impl CollapseArtifact {
         super::decode::validate_minimum_records(&reader, &header.counts)?;
         let output = super::decode::decode_output_edges(&mut reader, &header.counts)?;
         let steps = super::decode::decode_steps(&mut reader, &header.counts, limits)?;
-        super::decode::finish_decode(&reader)?;
+        reader.finish()?;
         super::decode::assemble_artifact(header, output, steps)
     }
 }

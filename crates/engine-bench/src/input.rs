@@ -77,20 +77,20 @@ pub(super) fn emit_collapsed(args: &Args, path: &str) -> Result<(), String> {
 }
 
 fn sparse_input(args: &Args) -> Result<SparseDistanceMatrix, String> {
-    let sparse = match read_input(&args.input, args.format, args.parse_threads)? {
-        Parsed::Triplets(n, triplets) => {
-            SparseDistanceMatrix::from_triplets(n, &triplets).map_err(|e| e.to_string())?
-        }
-        Parsed::Points(points) => {
-            let dist = DistanceMatrix::from_points(&points).map_err(|e| e.to_string())?;
-            threshold_to_sparse(&dist, args.threshold)?
-        }
-        Parsed::Condensed(data) => {
-            let dist = DistanceMatrix::from_condensed(data).map_err(|e| e.to_string())?;
-            threshold_to_sparse(&dist, args.threshold)?
-        }
-    };
-    Ok(sparse)
+    match read_input(&args.input, args.format, args.parse_threads)? {
+        Parsed::Triplets(n, triplets) => SparseDistanceMatrix::from_triplets(n, &triplets),
+        values => distance_matrix(values)?.to_sparse_at(args.threshold),
+    }
+    .map_err(|error| error.to_string())
+}
+
+pub(super) fn distance_matrix(values: Parsed) -> Result<DistanceMatrix, String> {
+    match values {
+        Parsed::Points(points) => DistanceMatrix::from_points(&points),
+        Parsed::Condensed(data) => DistanceMatrix::from_condensed(data),
+        Parsed::Triplets(..) => unreachable!("triplets take their own arms"),
+    }
+    .map_err(|error| error.to_string())
 }
 
 fn isolated_first_labels(sparse: &SparseDistanceMatrix) -> (Vec<usize>, usize) {
@@ -138,24 +138,4 @@ fn kept_fraction(before: usize, after: usize) -> f64 {
     } else {
         after as f64 / before as f64
     }
-}
-
-/// The thresholded graph of a dense matrix, as the sparse engine sees it.
-/// The vertex count comes from the matrix, so a vertex with no edge keeps
-/// its place and its essential H0 bar.
-pub(super) fn threshold_to_sparse(
-    dist: &DistanceMatrix,
-    threshold: f64,
-) -> Result<SparseDistanceMatrix, String> {
-    let n = dist.len();
-    let mut triplets: Vec<(usize, usize, f64)> = Vec::new();
-    for i in 1..n {
-        for j in 0..i {
-            let d = dist.get(i, j);
-            if d.is_finite() && d <= threshold {
-                triplets.push((i, j, d));
-            }
-        }
-    }
-    SparseDistanceMatrix::from_triplets(n, &triplets).map_err(|e| e.to_string())
 }

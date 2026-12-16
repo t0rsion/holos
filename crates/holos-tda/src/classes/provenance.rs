@@ -2,25 +2,10 @@ use sha2::{Digest, Sha256};
 
 use crate::{Bar, Cocycle, Error, Result, SparseDistanceMatrix};
 
-use super::canonical::basis_class_id;
-use super::model::{PersistentClass, PersistentClassProvenance};
+use super::canonical::{bar_bits_equal, basis_class_id, group_id};
+use super::model::{PersistentClass, PersistentClassProvenance, PersistentClassSpace};
 
 impl PersistentClassProvenance {
-    pub(crate) fn new(
-        graph: &SparseDistanceMatrix,
-        class_digest: [u8; 32],
-        interval: Bar,
-        cocycle: &Cocycle,
-    ) -> Self {
-        Self {
-            source_graph_digest: source_graph_digest(graph, cocycle.scale),
-            class_digest,
-            interval,
-            modulus: cocycle.modulus,
-            scale: cocycle.scale,
-        }
-    }
-
     /// Construct a provenance record from previously recorded digests.
     ///
     /// `class_digest` must be the canonical [`crate::BasisClassId`] bytes for the
@@ -41,10 +26,11 @@ impl PersistentClassProvenance {
         }
     }
 
-    /// Check the class identity, interval, and representative against a graph.
+    /// Check the class metadata and active graph against this record.
     ///
-    /// The class digest must equal the canonical [`crate::BasisClassId`] bytes for
-    /// the supplied cocycle.
+    /// `class_digest` supplies the [`crate::BasisClassId`] bytes. This method reads
+    /// only the field and scale from `cocycle`. [`PersistentClass::validate_provenance`]
+    /// also recomputes the identifier from the cocycle terms, group, and basis index.
     pub fn validate(
         &self,
         graph: &SparseDistanceMatrix,
@@ -53,7 +39,11 @@ impl PersistentClassProvenance {
         cocycle: &Cocycle,
     ) -> Result<()> {
         self.validate_metadata(class_digest, interval, cocycle)?;
-        if self.source_graph_digest != source_graph_digest(graph, self.scale) {
+        self.validate_source(source_graph_digest(graph, self.scale))
+    }
+
+    fn validate_source(&self, digest: [u8; 32]) -> Result<()> {
+        if self.source_graph_digest != digest {
             return Err(Error::InvalidInput(
                 "persistent class belongs to a different active graph".into(),
             ));
@@ -108,10 +98,75 @@ impl PersistentClass {
             Error::InvalidInput("persistent class has no interval-bound provenance".into())
         })?;
         provenance.validate(graph, *self.id.as_bytes(), self.interval, &self.cocycle)?;
+        self.validate_id()
+    }
+
+    pub(crate) fn validate_id(&self) -> Result<()> {
         if basis_class_id(self.group_id, self.basis_index, &self.cocycle) != self.id {
             return Err(Error::InvalidInput(
                 "persistent class identifier is not canonical".into(),
             ));
+        }
+        Ok(())
+    }
+}
+
+impl PersistentClassSpace {
+    pub(crate) fn validate_classes(
+        &self,
+        graph: &SparseDistanceMatrix,
+        modulus: u32,
+    ) -> Result<()> {
+        self.validate_basis_labels(modulus)?;
+        let mut source = None;
+        for class in &self.basis {
+            super::validate_h1_cocycle(graph, &class.cocycle)?;
+            if let Some(provenance) = &class.provenance {
+                provenance.validate_metadata(
+                    *class.id.as_bytes(),
+                    self.interval,
+                    &class.cocycle,
+                )?;
+                let digest =
+                    source.get_or_insert_with(|| source_graph_digest(graph, class.cocycle.scale));
+                provenance.validate_source(*digest)?;
+            }
+            class.validate_id()?;
+        }
+        let basis = self.basis.iter().map(|class| &class.cocycle);
+        if group_id(self.interval, modulus, basis) != self.id {
+            return Err(Error::InvalidInput(
+                "class space identifier does not match its basis".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_basis_labels(&self, modulus: u32) -> Result<()> {
+        let Some(first) = self.basis.first() else {
+            return Err(Error::InvalidInput("class space has no basis".into()));
+        };
+        if self.critical_pairs.len() != self.basis.len() {
+            return Err(Error::InvalidInput(
+                "class space must have one critical pair per basis vector".into(),
+            ));
+        }
+        if !valid_interval_and_scale(self.interval, first.cocycle.scale) {
+            return Err(Error::InvalidInput(
+                "invalid H1 class interval or representative scale".into(),
+            ));
+        }
+        for (index, class) in self.basis.iter().enumerate() {
+            if class.group_id != self.id
+                || class.basis_index != index
+                || !bar_bits_equal(class.interval, self.interval)
+                || class.cocycle.modulus != modulus
+                || class.cocycle.scale.to_bits() != first.cocycle.scale.to_bits()
+            {
+                return Err(Error::InvalidInput(format!(
+                    "class at basis index {index} does not match its space"
+                )));
+            }
         }
         Ok(())
     }
@@ -141,25 +196,28 @@ fn is_negative_zero(value: f64) -> bool {
 }
 
 pub(crate) fn source_graph_digest(graph: &SparseDistanceMatrix, scale: f64) -> [u8; 32] {
-    let active = graph
-        .edges()
-        .filter(|&(_, _, value)| value <= scale)
-        .collect::<Vec<_>>();
+    active_graph_digest(graph.len(), scale, || {
+        graph.edges().filter(|&(_, _, value)| value <= scale)
+    })
+}
+
+pub(super) fn active_graph_digest<I>(
+    vertex_count: usize,
+    scale: f64,
+    active: impl Fn() -> I,
+) -> [u8; 32]
+where
+    I: Iterator<Item = (usize, usize, f64)>,
+{
     let mut hash = Sha256::new();
     hash.update(b"holos-persistent-class-source-v1");
-    hash.update((graph.len() as u64).to_be_bytes());
+    hash.update((vertex_count as u64).to_be_bytes());
     hash.update(scale.to_bits().to_be_bytes());
-    hash.update((active.len() as u64).to_be_bytes());
-    for (u, v, value) in active {
+    hash.update((active().count() as u64).to_be_bytes());
+    for (u, v, value) in active() {
         hash.update((u as u64).to_be_bytes());
         hash.update((v as u64).to_be_bytes());
         hash.update(value.to_bits().to_be_bytes());
     }
     hash.finalize().into()
-}
-
-fn bar_bits_equal(a: Bar, b: Bar) -> bool {
-    a.dim == b.dim
-        && a.birth.to_bits() == b.birth.to_bits()
-        && a.death.to_bits() == b.death.to_bits()
 }

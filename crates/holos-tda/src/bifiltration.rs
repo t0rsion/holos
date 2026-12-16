@@ -68,17 +68,11 @@ impl BirthAntichain {
                 "a multicritical simplex needs at least one birth grade".into(),
             ));
         }
-        for (position, grade) in grades.iter().copied().enumerate() {
-            if grades
-                .iter()
-                .copied()
-                .enumerate()
-                .any(|(other, candidate)| other != position && candidate.precedes(grade))
-            {
-                return Err(Error::InvalidInput(
-                    "multicritical birth grades must be pairwise incomparable".into(),
-                ));
-            }
+        // In lexicographic order, incomparable grades strictly decrease in density.
+        if grades.windows(2).any(|pair| pair[0].precedes(pair[1])) {
+            return Err(Error::InvalidInput(
+                "multicritical birth grades must be pairwise incomparable".into(),
+            ));
         }
         Ok(Self { grades })
     }
@@ -90,22 +84,10 @@ impl BirthAntichain {
 
     /// Whether the simplex occurs at one grid position.
     pub fn supports(&self, grade: Bigrade) -> bool {
-        self.grades
-            .iter()
-            .copied()
-            .any(|birth| birth.precedes(grade))
-    }
-
-    fn from_candidates(candidates: impl IntoIterator<Item = Bigrade>) -> Result<Self> {
-        let mut minimal = Vec::<Bigrade>::new();
-        for grade in candidates {
-            if minimal.iter().copied().any(|birth| birth.precedes(grade)) {
-                continue;
-            }
-            minimal.retain(|birth| !grade.precedes(*birth));
-            minimal.push(grade);
-        }
-        Self::new(minimal)
+        let end = self
+            .grades
+            .partition_point(|birth| birth.scale <= grade.scale);
+        end != 0 && self.grades[end - 1].density <= grade.density
     }
 }
 
@@ -163,17 +145,6 @@ impl Default for BifiltrationLimits {
     }
 }
 
-impl BifiltrationLimits {
-    fn simplex_limit(self, dimension: usize) -> usize {
-        match dimension {
-            0 => self.complex.max_vertices,
-            1 => self.complex.max_edges,
-            2 => self.complex.max_triangles,
-            _ => self.complex.max_higher_simplices,
-        }
-    }
-}
-
 /// A finite simplicial bifiltration represented by antichain births.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MulticriticalBifiltration {
@@ -189,10 +160,20 @@ impl MulticriticalBifiltration {
         vertex_count: usize,
         scales: Vec<f64>,
         minimum_degrees: Vec<usize>,
-        mut simplices: Vec<Vec<MulticriticalSimplex>>,
+        simplices: Vec<Vec<MulticriticalSimplex>>,
         limits: BifiltrationLimits,
     ) -> Result<Self> {
         let scale_bits = validate_axes(vertex_count, &scales, &minimum_degrees, limits)?;
+        Self::from_axes(vertex_count, scale_bits, minimum_degrees, simplices, limits)
+    }
+
+    fn from_axes(
+        vertex_count: usize,
+        scale_bits: Vec<u64>,
+        minimum_degrees: Vec<usize>,
+        mut simplices: Vec<Vec<MulticriticalSimplex>>,
+        limits: BifiltrationLimits,
+    ) -> Result<Self> {
         if simplices.is_empty() {
             simplices.push(Vec::new());
         }
@@ -278,11 +259,11 @@ impl MulticriticalBifiltration {
     fn validate_simplices(
         &self,
         limits: BifiltrationLimits,
-    ) -> Result<BTreeMap<Vec<usize>, &BirthAntichain>> {
+    ) -> Result<BTreeMap<&[usize], &BirthAntichain>> {
         let mut births = 0usize;
-        let mut by_key = BTreeMap::<Vec<usize>, &BirthAntichain>::new();
+        let mut by_key = BTreeMap::<&[usize], &BirthAntichain>::new();
         for (dimension, simplices) in self.simplices.iter().enumerate() {
-            if simplices.len() > limits.simplex_limit(dimension) {
+            if simplices.len() > limits.complex.for_dimension(dimension) {
                 return Err(Error::InvalidInput(format!(
                     "bifiltration dimension {dimension} exceeds its simplex limit"
                 )));
@@ -302,10 +283,7 @@ impl MulticriticalBifiltration {
                         "bifiltration birth-grade count exceeds its limit".into(),
                     ));
                 }
-                if by_key
-                    .insert(simplex.vertices.clone(), &simplex.births)
-                    .is_some()
-                {
+                if by_key.insert(&simplex.vertices, &simplex.births).is_some() {
                     return Err(Error::InvalidInput(format!(
                         "bifiltration simplex {:?} occurs more than once",
                         simplex.vertices
@@ -343,9 +321,10 @@ impl BifiltrationSlice {
 
     /// Build a zero-weight graph from the one-skeleton.
     ///
-    /// The graph retains the original vertex count. Use it for positive-
-    /// dimensional flag cohomology. `active_vertices` records which isolated
-    /// vertices actually occur, so this graph alone does not represent H0.
+    /// Pass the original [vertex count](MulticriticalBifiltration::vertex_count).
+    /// The graph supports positive-dimensional flag cohomology. Use
+    /// `active_vertices` to distinguish absent vertices from isolated ones
+    /// when computing H0.
     pub fn h1_graph(&self, vertex_count: usize) -> Result<SparseDistanceMatrix> {
         let edges = self
             .simplices

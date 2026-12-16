@@ -9,13 +9,10 @@ use crate::simplex::Simplex;
 use super::pairing::insert_vertex;
 use super::{ApparentPair, Engine, PairScratch, Pairing};
 
-/// The working-column construction of 0.5.0, kept verbatim as the reference
-/// the shipped construction is tested against. It sifts each cofacet into the
-/// heap as it arrives.
+/// Reference searches for apparent pairs and working columns.
 #[cfg(test)]
 impl<C: Coeffs + Sync, D: Distances + Sync> Engine<'_, C, D> {
-    /// The facet diameter of 0.6, kept as the reference the table-based
-    /// maxima are tested against. It reads every pair of the facet.
+    /// Compute the reference diameter from every edge of the facet.
     fn simplex_diameter_reference(&self, vertices: &[usize]) -> f64 {
         let mut d = 0.0f64;
         for (a, &va) in vertices.iter().enumerate() {
@@ -26,10 +23,7 @@ impl<C: Coeffs + Sync, D: Distances + Sync> Engine<'_, C, D> {
         d
     }
 
-    /// The zero-pivot facet search of 0.6, kept verbatim as the reference
-    /// the shipped search is tested against. It takes the facet index from
-    /// `FacetIter`, which searches for the vertex it drops, and the facet
-    /// diameter from the distance source.
+    /// Search the facets in `FacetIter` order and recompute each diameter.
     pub(super) fn zero_pivot_facet_reference(
         &self,
         vertices: &[usize],
@@ -49,9 +43,7 @@ impl<C: Coeffs + Sync, D: Distances + Sync> Engine<'_, C, D> {
         None
     }
 
-    /// The zero-apparent classifier of 0.6, kept as the reference the
-    /// shipped classifier is tested against. It searches the facets with
-    /// [`Engine::zero_pivot_facet_reference`].
+    /// Classify a pair with [`Engine::zero_pivot_facet_reference`].
     pub(super) fn zero_apparent_reference(
         &self,
         vertices: &[usize],
@@ -60,7 +52,7 @@ impl<C: Coeffs + Sync, D: Distances + Sync> Engine<'_, C, D> {
         pairing: Pairing,
         scratch: &mut PairScratch,
     ) -> Option<ApparentPair> {
-        let PairScratch { facet, cofacet, .. } = scratch;
+        let PairScratch { facet, cofacet } = scratch;
         match pairing {
             Pairing::Facet => {
                 let (f, k, _) = self.zero_pivot_facet_reference(vertices, simplex, dim, facet)?;
@@ -126,7 +118,9 @@ impl<C: Coeffs + Sync, D: Distances + Sync> Engine<'_, C, D> {
         for c in cofacet_buf.iter() {
             working_cob.push(HeapEntry::new(*c));
         }
-        self.get_pivot(working_cob)
+        let pivot = self.ops.pop_pivot(working_cob)?;
+        working_cob.push(HeapEntry::new(pivot));
+        Some(pivot)
     }
 
     pub(super) fn build_full_coboundary_reference(

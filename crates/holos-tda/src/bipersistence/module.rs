@@ -3,14 +3,19 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use crate::bifiltration::DegreeRipsBifiltration;
-use crate::cohomology::{CohomologySpace, cohomology_restriction, cohomology_space};
+use crate::bifiltration::{
+    DegreeRipsBifiltration, MulticriticalBifiltration, MulticriticalSimplex,
+};
+use crate::cohomology::{CohomologySpace, cohomology_space, restriction_columns};
+use crate::linear::{SparseVector, row_rank};
 use crate::{Error, Result, SparseDistanceMatrix};
 
-use super::linear::{LinearMap, linear_from_restriction, public_terms, rank};
+use super::linear::{LinearMap, public_terms, validate_terms};
 use super::{
     Bigrade, BipersistenceLimits, BipersistenceMap, BipersistenceMapColumn, BipersistenceNode,
 };
+
+type StateMaps = BTreeMap<(usize, usize), usize>;
 
 /// Exact finite `H¹` module of a degree-Rips bifiltration.
 ///
@@ -18,15 +23,12 @@ use super::{
 /// dual homology inclusion maps over the same field.
 #[derive(Debug, Clone)]
 pub struct BipersistenceModule {
-    pub(super) degree_rips: DegreeRipsBifiltration,
+    degree_rips: DegreeRipsBifiltration,
     pub(super) modulus: u32,
-    pub(super) scales: Vec<f64>,
-    pub(super) minimum_degrees: Vec<usize>,
-    pub(super) nodes: Vec<BipersistenceNode>,
-    pub(super) cover_maps: Vec<BipersistenceMap>,
-    pub(super) cover_positions: BTreeMap<(Bigrade, Bigrade), usize>,
-    pub(super) graphs: Vec<Arc<SparseDistanceMatrix>>,
-    pub(super) spaces: Vec<Arc<CohomologySpace>>,
+    scales: Vec<f64>,
+    grid: Arc<NodeGrid>,
+    cover_maps: Vec<BipersistenceMap>,
+    state_maps: Arc<StateMaps>,
     pub(super) limits: BipersistenceLimits,
 }
 
@@ -43,38 +45,38 @@ impl BipersistenceModule {
         validate_h1_dimension(degree_rips)?;
         let bifiltration = degree_rips.bifiltration();
         let scales = bifiltration.scales().collect::<Vec<_>>();
-        let minimum_degrees = bifiltration.minimum_degrees().to_vec();
-        let (node_count, cover_count) = grid_sizes(&scales, &minimum_degrees, limits)?;
-        let BuiltNodes {
-            nodes,
-            graphs,
-            spaces,
-            space_positions,
-        } = build_nodes(
-            bifiltration,
-            &scales,
-            &minimum_degrees,
-            modulus,
-            limits,
-            node_count,
-        )?;
+        let (node_count, cover_count) =
+            Self::grid_sizes(scales.len(), bifiltration.minimum_degrees().len())?;
+        limits.check_grid(node_count, cover_count)?;
+        let grid = build_nodes(bifiltration, modulus, limits, node_count)?;
 
         let mut module = Self {
             degree_rips: degree_rips.clone(),
             modulus,
             scales,
-            minimum_degrees,
-            nodes,
+            grid: Arc::new(grid),
             cover_maps: Vec::with_capacity(cover_count),
-            cover_positions: BTreeMap::new(),
-            graphs,
-            spaces,
+            state_maps: Arc::default(),
             limits,
         };
-        module.populate_covers(&space_positions)?;
+        let state_maps = module.populate_covers()?;
         module.validate_map_terms()?;
         module.check_squares()?;
+        module.state_maps = Arc::new(state_maps);
         Ok(module)
+    }
+
+    pub(crate) fn grid_sizes(scales: usize, densities: usize) -> Result<(usize, usize)> {
+        let nodes = scales
+            .checked_mul(densities)
+            .ok_or_else(|| Error::InvalidInput("bipersistence grid size overflows".into()))?;
+        // Each row and column has one fewer cover than nodes.
+        let horizontal = nodes.saturating_sub(densities);
+        let vertical = nodes.saturating_sub(scales);
+        let covers = horizontal
+            .checked_add(vertical)
+            .ok_or_else(|| Error::InvalidInput("bipersistence cover count overflows".into()))?;
+        Ok((nodes, covers))
     }
 
     /// Prime coefficient modulus.
@@ -89,12 +91,12 @@ impl BipersistenceModule {
 
     /// Minimum degrees in strict descending order.
     pub fn minimum_degrees(&self) -> &[usize] {
-        &self.minimum_degrees
+        self.degree_rips.bifiltration().minimum_degrees()
     }
 
     /// Nodes in scale-major, then density-major order.
     pub fn nodes(&self) -> &[BipersistenceNode] {
-        &self.nodes
+        &self.grid.nodes
     }
 
     /// Checked horizontal and vertical cover maps.
@@ -110,7 +112,7 @@ impl BipersistenceModule {
     /// Return one module node.
     pub fn node(&self, grade: Bigrade) -> Result<&BipersistenceNode> {
         self.validate_grade(grade)?;
-        Ok(&self.nodes[self.node_index(grade)])
+        Ok(&self.grid.nodes[self.node_index(grade)])
     }
 
     /// Return the zero-weight graph used for `H¹` at one grid node.
@@ -120,21 +122,26 @@ impl BipersistenceModule {
     /// slice.
     pub fn h1_graph(&self, grade: Bigrade) -> Result<&SparseDistanceMatrix> {
         self.validate_grade(grade)?;
-        Ok(self.graphs[self.node_index(grade)].as_ref())
+        Ok(&self.grid.states[self.space_position(grade)].graph)
     }
 
     /// Return the canonical `H¹` space at one grid node.
     pub fn cohomology_space(&self, grade: Bigrade) -> Result<&CohomologySpace> {
         self.validate_grade(grade)?;
-        Ok(self.spaces[self.node_index(grade)].as_ref())
+        Ok(&self.grid.states[self.space_position(grade)].space)
     }
 
     /// Return one checked cover map.
     pub fn cover_map(&self, lower: Bigrade, upper: Bigrade) -> Result<&BipersistenceMap> {
-        let position = self.cover_positions.get(&(lower, upper)).ok_or_else(|| {
-            Error::InvalidInput("the requested grades do not form a grid cover".into())
-        })?;
-        Ok(&self.cover_maps[*position])
+        // At each lower grade, the scale cover precedes the density cover.
+        self.cover_maps
+            .binary_search_by_key(&(lower, std::cmp::Reverse(upper)), |map| {
+                (map.lower_grade, std::cmp::Reverse(map.upper_grade))
+            })
+            .map(|index| &self.cover_maps[index])
+            .map_err(|_| {
+                Error::InvalidInput("the requested grades do not form a grid cover".into())
+            })
     }
 
     pub(super) fn scale_count(&self) -> usize {
@@ -142,10 +149,14 @@ impl BipersistenceModule {
     }
 
     pub(super) fn density_count(&self) -> usize {
-        self.minimum_degrees.len()
+        self.minimum_degrees().len()
     }
 
-    pub(super) fn node_index(&self, grade: Bigrade) -> usize {
+    pub(super) fn space_position(&self, grade: Bigrade) -> usize {
+        self.grid.positions[self.node_index(grade)]
+    }
+
+    fn node_index(&self, grade: Bigrade) -> usize {
         grade.scale() * self.density_count() + grade.density()
     }
 
@@ -169,98 +180,96 @@ impl BipersistenceModule {
         Ok(())
     }
 
+    /// The caller has checked both grades. Interned graphs have fixed bases,
+    /// so any checked restriction between them has the same columns.
+    pub(super) fn state_map(&self, lower: Bigrade, upper: Bigrade) -> Option<&BipersistenceMap> {
+        let key = (self.space_position(upper), self.space_position(lower));
+        self.state_maps.get(&key).map(|&i| &self.cover_maps[i])
+    }
+
     fn push_cover(
         &mut self,
         lower: Bigrade,
         upper: Bigrade,
-        space_positions: &[usize],
-        map_cache: &mut BTreeMap<(usize, usize), Arc<LinearMap>>,
+        map_cache: &mut StateMaps,
     ) -> Result<()> {
-        let lower_position = self.node_index(lower);
-        let upper_position = self.node_index(upper);
-        let key = (
-            space_positions[upper_position],
-            space_positions[lower_position],
-        );
-        let linear = if let Some(linear) = map_cache.get(&key) {
-            Arc::clone(linear)
+        let key = (self.space_position(upper), self.space_position(lower));
+        let map = if let Some(&position) = map_cache.get(&key) {
+            BipersistenceMap {
+                lower_grade: lower,
+                upper_grade: upper,
+                ..self.cover_maps[position].clone()
+            }
         } else {
-            let restriction = cohomology_restriction(
-                self.graphs[upper_position].as_ref(),
-                self.spaces[upper_position].as_ref(),
-                self.graphs[lower_position].as_ref(),
-                self.spaces[lower_position].as_ref(),
-            )?;
-            let linear = Arc::new(linear_from_restriction(
-                &restriction,
-                self.spaces[upper_position].as_ref(),
-                self.spaces[lower_position].as_ref(),
-            )?);
-            map_cache.insert(key, Arc::clone(&linear));
-            linear
+            let source = &self.grid.states[key.0];
+            let target = &self.grid.states[key.1];
+            let columns =
+                restriction_columns(&source.graph, &source.space, &target.graph, &target.space)?;
+            let map = self.public_map(lower, upper, columns);
+            self.check_cover(&map)?;
+            map_cache.insert(key, self.cover_maps.len());
+            map
         };
-        let map = self.public_map(lower, upper, linear.as_ref());
-        let position = self.cover_maps.len();
-        self.cover_positions.insert((lower, upper), position);
         self.cover_maps.push(map);
         Ok(())
     }
 
-    pub(super) fn cover_linear(&self, lower: Bigrade, upper: Bigrade) -> Result<LinearMap> {
-        self.linear_from_public(self.cover_map(lower, upper)?)
-    }
-
-    pub(super) fn linear_from_public(&self, map: &BipersistenceMap) -> Result<LinearMap> {
-        let source_rank = self.node(map.upper_grade)?.rank;
+    fn check_cover(&self, map: &BipersistenceMap) -> Result<()> {
         let target_rank = self.node(map.lower_grade)?.rank;
-        if map.columns.len() != source_rank {
+        if map.columns.len() != self.node(map.upper_grade)?.rank {
             return Err(Error::InvalidInput(
                 "bipersistence map has the wrong source rank".into(),
             ));
         }
-        let mut columns = Vec::with_capacity(source_rank);
         for (source, column) in map.columns.iter().enumerate() {
             if column.source_basis_index != source {
                 return Err(Error::InvalidInput(
                     "bipersistence map columns are not canonical".into(),
                 ));
             }
-            columns.push(super::linear::coordinate_vector(
+            validate_terms(
                 &column.image,
                 target_rank,
                 self.modulus,
                 "bipersistence map image is not canonical",
-            )?);
+            )?;
         }
-        Ok(LinearMap {
-            source_rank,
-            target_rank,
-            columns,
-        })
+        Ok(())
     }
 
     pub(super) fn public_map(
         &self,
         lower: Bigrade,
         upper: Bigrade,
-        linear: &LinearMap,
+        vectors: Vec<SparseVector>,
     ) -> BipersistenceMap {
+        let columns = vectors
+            .iter()
+            .enumerate()
+            .map(|(source_basis_index, image)| BipersistenceMapColumn {
+                source_basis_index,
+                image: public_terms(image),
+            })
+            .collect();
         BipersistenceMap {
             lower_grade: lower,
             upper_grade: upper,
-            source_space: self.nodes[self.node_index(upper)].space,
-            target_space: self.nodes[self.node_index(lower)].space,
-            rank: rank(linear.columns.clone(), linear.target_rank, self.modulus),
-            columns: linear
-                .columns
-                .iter()
-                .enumerate()
-                .map(|(source_basis_index, image)| BipersistenceMapColumn {
-                    source_basis_index,
-                    image: public_terms(image),
-                })
-                .collect(),
+            source_space: self.grid.nodes[self.node_index(upper)].space,
+            target_space: self.grid.nodes[self.node_index(lower)].space,
+            rank: row_rank(vectors, u64::from(self.modulus)),
+            columns,
         }
+    }
+
+    pub(super) fn apply_cover(
+        &self,
+        lower: Bigrade,
+        upper: Bigrade,
+        linear: &mut LinearMap,
+    ) -> Result<()> {
+        let cover = self.cover_map(lower, upper)?;
+        let target_rank = self.grid.nodes[self.node_index(lower)].rank;
+        linear.apply_cover(cover, target_rank, self.modulus)
     }
 
     fn check_squares(&self) -> Result<()> {
@@ -268,16 +277,10 @@ impl BipersistenceModule {
             for density in 0..self.density_count().saturating_sub(1) {
                 let lower = Bigrade::new(scale, density);
                 let upper = Bigrade::new(scale + 1, density + 1);
-                let scale_first = LinearMap::compose(
-                    &self.cover_linear(lower, Bigrade::new(scale, density + 1))?,
-                    &self.cover_linear(Bigrade::new(scale, density + 1), upper)?,
-                    self.modulus,
-                )?;
-                let density_first = LinearMap::compose(
-                    &self.cover_linear(lower, Bigrade::new(scale + 1, density))?,
-                    &self.cover_linear(Bigrade::new(scale + 1, density), upper)?,
-                    self.modulus,
-                )?;
+                let scale_first = self.linear_map(lower, upper)?;
+                let middle = Bigrade::new(scale + 1, density);
+                let mut density_first = self.linear_map(middle, upper)?;
+                self.apply_cover(lower, middle, &mut density_first)?;
                 if scale_first != density_first {
                     return Err(Error::InvalidInput(format!(
                         "bipersistence square at ({scale}, {density}) does not commute"
@@ -298,86 +301,70 @@ fn validate_h1_dimension(degree_rips: &DegreeRipsBifiltration) -> Result<()> {
     Ok(())
 }
 
-fn grid_sizes(
-    scales: &[f64],
-    minimum_degrees: &[usize],
-    limits: BipersistenceLimits,
-) -> Result<(usize, usize)> {
-    let node_count = scales
-        .len()
-        .checked_mul(minimum_degrees.len())
-        .ok_or_else(|| Error::InvalidInput("bipersistence grid size overflows".into()))?;
-    if node_count > limits.max_nodes {
-        return Err(Error::InvalidInput(format!(
-            "bipersistence node count exceeds the limit {}",
-            limits.max_nodes
-        )));
+impl BipersistenceLimits {
+    pub(crate) fn check_grid(&self, nodes: usize, covers: usize) -> Result<()> {
+        if nodes > self.max_nodes {
+            return Err(Error::InvalidInput(format!(
+                "bipersistence node count exceeds the limit {}",
+                self.max_nodes
+            )));
+        }
+        if covers > self.max_cover_maps {
+            return Err(Error::InvalidInput(format!(
+                "bipersistence cover count exceeds the limit {}",
+                self.max_cover_maps
+            )));
+        }
+        Ok(())
     }
-    let horizontal = scales
-        .len()
-        .saturating_sub(1)
-        .checked_mul(minimum_degrees.len())
-        .ok_or_else(|| Error::InvalidInput("bipersistence cover count overflows".into()))?;
-    let vertical = minimum_degrees
-        .len()
-        .saturating_sub(1)
-        .checked_mul(scales.len())
-        .ok_or_else(|| Error::InvalidInput("bipersistence cover count overflows".into()))?;
-    let cover_count = horizontal
-        .checked_add(vertical)
-        .ok_or_else(|| Error::InvalidInput("bipersistence cover count overflows".into()))?;
-    if cover_count > limits.max_cover_maps {
-        return Err(Error::InvalidInput(format!(
-            "bipersistence cover count exceeds the limit {}",
-            limits.max_cover_maps
-        )));
-    }
-    Ok((node_count, cover_count))
 }
 
 fn build_nodes(
-    bifiltration: &crate::bifiltration::MulticriticalBifiltration,
-    scales: &[f64],
-    minimum_degrees: &[usize],
+    bifiltration: &MulticriticalBifiltration,
     modulus: u32,
     limits: BipersistenceLimits,
     node_count: usize,
-) -> Result<BuiltNodes> {
-    let mut nodes = Vec::with_capacity(node_count);
-    let mut graphs = Vec::with_capacity(node_count);
-    let mut spaces = Vec::with_capacity(node_count);
-    let mut space_positions = Vec::with_capacity(node_count);
-    let mut graph_cache = BTreeMap::new();
+) -> Result<NodeGrid> {
+    let mut built = NodeGrid {
+        nodes: Vec::with_capacity(node_count),
+        positions: Vec::with_capacity(node_count),
+        states: Vec::new(),
+    };
+    // Fixed vertex labels and weights make the edge positions an exact key.
+    let edges = bifiltration
+        .simplices()
+        .get(1)
+        .map_or(&[][..], Vec::as_slice);
+    let vertex_count = bifiltration.vertex_count();
+    let density_count = bifiltration.minimum_degrees().len();
+    let mut graph_positions = BTreeMap::new();
+    let mut active = Vec::new();
     let mut total_rank = 0usize;
-    for scale in 0..scales.len() {
-        for density in 0..minimum_degrees.len() {
-            let grade = Bigrade::new(scale, density);
-            let slice = bifiltration.slice(grade)?;
-            let graph = slice.h1_graph(bifiltration.vertex_count())?;
-            let key = ActiveGraphKey::from_graph(&graph);
-            let (graph, space, space_position) =
-                if let Some((cached_graph, cached_space, space_position)) = graph_cache.get(&key) {
-                    (
-                        Arc::clone(cached_graph),
-                        Arc::clone(cached_space),
-                        *space_position,
-                    )
+    for scale in 0..bifiltration.scales().len() {
+        let births = edge_births_at_scale(edges, scale, density_count);
+        active.clear();
+        let mut space_position = 0;
+        for (density, added) in births.into_iter().enumerate() {
+            if density == 0 || !added.is_empty() {
+                active.extend(added);
+                active.sort_unstable();
+                space_position = if let Some(&position) = graph_positions.get(&active) {
+                    position
                 } else {
-                    let graph = Arc::new(graph);
-                    let space = Arc::new(cohomology_space(
-                        graph.as_ref(),
-                        1,
-                        0.0,
-                        modulus,
-                        limits.cohomology,
-                    )?);
-                    let space_position = graph_cache.len();
-                    graph_cache.insert(
-                        key,
-                        (Arc::clone(&graph), Arc::clone(&space), space_position),
-                    );
-                    (graph, space, space_position)
+                    let triplets: Vec<_> = active
+                        .iter()
+                        .map(|&position| edges[position].vertices())
+                        .map(|edge| (edge[0], edge[1], 0.0))
+                        .collect();
+                    let graph = SparseDistanceMatrix::from_triplets(vertex_count, &triplets)?;
+                    let space = cohomology_space(&graph, 1, 0.0, modulus, limits.cohomology)?;
+                    let position = built.states.len();
+                    graph_positions.insert(active.clone(), position);
+                    built.states.push(NodeState { graph, space });
+                    position
                 };
+            }
+            let space = &built.states[space_position].space;
             total_rank = total_rank
                 .checked_add(space.rank())
                 .ok_or_else(|| Error::InvalidInput("bipersistence total rank overflows".into()))?;
@@ -387,74 +374,62 @@ fn build_nodes(
                     limits.max_total_rank
                 )));
             }
-            nodes.push(BipersistenceNode {
-                grade,
+            built.nodes.push(BipersistenceNode {
+                grade: Bigrade::new(scale, density),
                 space: space.id(),
                 rank: space.rank(),
             });
-            graphs.push(graph);
-            spaces.push(space);
-            space_positions.push(space_position);
+            built.positions.push(space_position);
         }
     }
-    Ok(BuiltNodes {
-        nodes,
-        graphs,
-        spaces,
-        space_positions,
-    })
+    Ok(built)
 }
 
-struct BuiltNodes {
+fn edge_births_at_scale(
+    edges: &[MulticriticalSimplex],
+    scale: usize,
+    density_count: usize,
+) -> Vec<Vec<usize>> {
+    let mut births = vec![Vec::new(); density_count];
+    for (position, edge) in edges.iter().enumerate() {
+        let grades = edge.births().grades();
+        let end = grades.partition_point(|birth| birth.scale() <= scale);
+        // The last eligible birth has the smallest density index.
+        if let Some(birth) = grades[..end].last() {
+            births[birth.density()].push(position);
+        }
+    }
+    births
+}
+
+#[derive(Debug)]
+struct NodeGrid {
     nodes: Vec<BipersistenceNode>,
-    graphs: Vec<Arc<SparseDistanceMatrix>>,
-    spaces: Vec<Arc<CohomologySpace>>,
-    space_positions: Vec<usize>,
+    positions: Vec<usize>,
+    states: Vec<NodeState>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct ActiveGraphKey {
-    vertex_count: usize,
-    edges: Vec<(usize, usize, u64)>,
-}
-
-impl ActiveGraphKey {
-    fn from_graph(graph: &SparseDistanceMatrix) -> Self {
-        Self {
-            vertex_count: graph.len(),
-            edges: graph
-                .edges()
-                .map(|(u, v, value)| (u, v, value.to_bits()))
-                .collect(),
-        }
-    }
+#[derive(Debug)]
+struct NodeState {
+    graph: SparseDistanceMatrix,
+    space: CohomologySpace,
 }
 
 impl BipersistenceModule {
-    fn populate_covers(&mut self, space_positions: &[usize]) -> Result<()> {
+    fn populate_covers(&mut self) -> Result<StateMaps> {
         let mut map_cache = BTreeMap::new();
         for scale in 0..self.scale_count() {
             for density in 0..self.density_count() {
                 let lower = Bigrade::new(scale, density);
                 if scale + 1 < self.scale_count() {
-                    self.push_cover(
-                        lower,
-                        Bigrade::new(scale + 1, density),
-                        space_positions,
-                        &mut map_cache,
-                    )?;
+                    self.push_cover(lower, Bigrade::new(scale + 1, density), &mut map_cache)?;
                 }
                 if density + 1 < self.density_count() {
-                    self.push_cover(
-                        lower,
-                        Bigrade::new(scale, density + 1),
-                        space_positions,
-                        &mut map_cache,
-                    )?;
+                    self.push_cover(lower, Bigrade::new(scale, density + 1), &mut map_cache)?;
                 }
             }
         }
-        Ok(())
+        Ok(map_cache)
     }
 
     fn validate_map_terms(&self) -> Result<()> {

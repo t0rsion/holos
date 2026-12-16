@@ -13,36 +13,16 @@ fn with_edge_collapse_sets_the_flag() {
     let p = RipsParams::new(2).with_edge_collapse();
     assert!(p.collapse_edges, "with_edge_collapse must set the flag");
     assert_eq!(p.max_dim, 2, "with_edge_collapse must keep max_dim");
-    assert_eq!(
-        p.collapse_schedule,
-        CollapseSchedule::Serial,
-        "the serial schedule must be the default"
-    );
-    for schedule in [
-        CollapseSchedule::Ordered,
-        CollapseSchedule::Rounds,
-        CollapseSchedule::Adaptive,
-    ] {
-        let p = RipsParams::new(2).with_collapse_schedule(schedule);
-        assert!(p.collapse_edges, "with_collapse_schedule must set the flag");
-        assert_eq!(p.collapse_schedule, schedule);
-    }
 }
 
 #[test]
-fn every_schedule_gives_the_same_diagram_at_every_thread_count() {
+fn edge_collapse_gives_the_same_diagram_at_every_thread_count() {
     let fixtures: [(&str, DistanceMatrix); 5] = [
         ("apex", level_dependent_apex_matrix()),
         ("points", battery_points()),
         ("ties", battery_ties()),
         ("zeros", battery_zeros()),
         ("disconnected", battery_disconnected()),
-    ];
-    let schedules = [
-        CollapseSchedule::Serial,
-        CollapseSchedule::Ordered,
-        CollapseSchedule::Rounds,
-        CollapseSchedule::Adaptive,
     ];
     for (name, dense) in &fixtures {
         let sparse = sparse_from_dense(dense);
@@ -53,24 +33,21 @@ fn every_schedule_gives_the_same_diagram_at_every_thread_count() {
                     let plain_sparse =
                         sparse_bars(&sparse, max_dim, threshold, modulus, 1, ALL_ON, false);
                     for &threads in &THREAD_COUNTS {
-                        for schedule in schedules {
-                            let label = format!(
-                                "{name}: p={modulus} threshold={threshold:?} max_dim={max_dim} \
-                                 threads={threads} schedule={schedule:?}"
-                            );
-                            let p = params(max_dim, threshold, modulus, threads, ALL_ON, false)
-                                .with_collapse_schedule(schedule);
-                            assert_eq!(
-                                canon(&rips_persistence(dense, &p).unwrap()),
-                                plain,
-                                "{label}: dense"
-                            );
-                            assert_eq!(
-                                canon(&rips_persistence_sparse(&sparse, &p).unwrap()),
-                                plain_sparse,
-                                "{label}: sparse"
-                            );
-                        }
+                        let label = format!(
+                            "{name}: p={modulus} threshold={threshold:?} max_dim={max_dim} \
+                             threads={threads}"
+                        );
+                        let p = params(max_dim, threshold, modulus, threads, ALL_ON, true);
+                        assert_eq!(
+                            canon(&rips_persistence(dense, &p).unwrap()),
+                            plain,
+                            "{label}: dense"
+                        );
+                        assert_eq!(
+                            canon(&rips_persistence_sparse(&sparse, &p).unwrap()),
+                            plain_sparse,
+                            "{label}: sparse"
+                        );
                     }
                 }
             }
@@ -81,9 +58,7 @@ fn every_schedule_gives_the_same_diagram_at_every_thread_count() {
 #[test]
 fn convenience_path_matches_the_standalone_path() {
     // The flag on RipsParams runs the serial version 1 schedule, whose
-    // output equals the serial entry point's exactly; the version 2 entry
-    // point follows a different schedule and stops at a different graph.
-    // Both must give the same diagram as the pipeline.
+    // output equals the serial entry point's exactly.
     let dense = level_dependent_apex_matrix();
     let sparse = sparse_from_dense(&dense);
     let standalone_bars = |collapsed: &CollapsedRips, max_dim: usize, modulus: u32| {
@@ -103,12 +78,6 @@ fn convenience_path_matches_the_standalone_path() {
                 let label = format!("p={modulus} threshold={threshold:?} max_dim={max_dim}");
 
                 let convenience = dense_bars(&dense, max_dim, threshold, modulus, 1, ALL_ON, true);
-                let collapsed = collapse_dense_rounds_parallel(&dense, threshold, 1).unwrap();
-                assert_eq!(
-                    convenience,
-                    standalone_bars(&collapsed, max_dim, modulus),
-                    "{label}: dense entry point"
-                );
                 let serial = collapse_dense(&dense, threshold).unwrap();
                 assert_eq!(
                     convenience,
@@ -118,12 +87,6 @@ fn convenience_path_matches_the_standalone_path() {
 
                 let convenience =
                     sparse_bars(&sparse, max_dim, threshold, modulus, 1, ALL_ON, true);
-                let collapsed = collapse_sparse_rounds_parallel(&sparse, threshold, 1).unwrap();
-                assert_eq!(
-                    convenience,
-                    standalone_bars(&collapsed, max_dim, modulus),
-                    "{label}: sparse entry point"
-                );
                 let serial = collapse_sparse(&sparse, threshold).unwrap();
                 assert_eq!(
                     convenience,

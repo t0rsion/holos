@@ -44,7 +44,7 @@ fn the_bounded_fold_stops_at_the_first_distance_above_the_bound() {
         inner: &dense,
         reads: std::cell::Cell::new(0),
     };
-    let bt = BinomialTable::new(4, 3).unwrap();
+    let bt = BinomialTable::new(4, 3, 2).unwrap();
     let verts = [0usize, 1usize];
     let simplex = Simplex {
         diameter: 1.0,
@@ -83,7 +83,7 @@ fn the_upper_only_merge_stops_at_the_top_simplex_vertex() {
         triplets.push((3, v, near));
     }
     let sparse = SparseDistanceMatrix::from_triplets(6, &triplets).unwrap();
-    let bt = BinomialTable::new(6, 3).unwrap();
+    let bt = BinomialTable::new(6, 3, 2).unwrap();
     let verts = [2usize, 3usize];
     let simplex = Simplex {
         diameter: near,
@@ -106,7 +106,7 @@ fn the_upper_only_merge_stops_at_the_top_simplex_vertex() {
 fn a_vacuous_bound_drops_nothing() {
     let mut rng = Rng::new(0x51ed_2701);
     let (sparse, _) = random_graph(&mut rng, 7);
-    let bt = BinomialTable::new(7, 3).unwrap();
+    let bt = BinomialTable::new(7, 3, 2).unwrap();
     let (u, v) = sparse
         .edges()
         .map(|(u, v, _)| (u, v))
@@ -162,7 +162,7 @@ fn a_zero_bound_keeps_the_cofacets_at_zero() {
         .collect();
     let sparse = SparseDistanceMatrix::from_triplets(5, &triplets).unwrap();
     let dense = densify(&sparse);
-    let bt = BinomialTable::new(5, 3).unwrap();
+    let bt = BinomialTable::new(5, 3, 2).unwrap();
     let verts = [1usize, 2usize];
     let simplex = Simplex {
         diameter: 0.0,
@@ -189,7 +189,7 @@ fn the_dense_walk_matches_the_default_fold() {
         for round in 0..4 {
             let (_, dense) = random_graph(&mut rng, n);
             let max_dim = if round % 2 == 0 { 1 } else { 2 };
-            let bt = BinomialTable::new(n, max_dim + 2).unwrap();
+            let bt = BinomialTable::new(n, max_dim + 2, 2).unwrap();
             let plain = Counting {
                 inner: &dense,
                 reads: std::cell::Cell::new(0),
@@ -268,6 +268,89 @@ fn the_two_storage_forms_agree() {
 }
 
 #[test]
+fn sparse_conversion_preserves_labels_and_finite_weights() {
+    let inf = f64::INFINITY;
+    let distances = DistanceMatrix::from_condensed(vec![0.0, inf, 1.0, inf, 2.0, inf]).unwrap();
+    let graph = distances.to_sparse_at(1.0).unwrap();
+    assert_eq!(graph.len(), 4);
+    assert_eq!(
+        graph.edges().collect::<Vec<_>>(),
+        [(0, 1, 0.0), (1, 2, 1.0)]
+    );
+    assert_eq!(graph.get(1, 3), inf);
+    let full = distances.to_sparse_at(inf).unwrap();
+    assert_eq!(full.num_edges(), 3);
+    assert_eq!(full.get(1, 3), 2.0);
+    assert_eq!(full.get(0, 2), inf);
+}
+
+fn build_from_two_passes(
+    first: &[(usize, usize, f64)],
+    second: &[(usize, usize, f64)],
+) -> crate::Result<SparseDistanceMatrix> {
+    let replay = std::cell::Cell::new(false);
+    let rows = std::iter::once_with(|| if replay.replace(true) { second } else { first });
+    SparseDistanceMatrix::from_triplet_iter(4, rows.flatten().copied())
+}
+
+#[test]
+fn triplet_replay_checks_entries_and_degrees() {
+    let rows = [(0, 1, 1.0), (2, 3, 2.0)];
+    for other in [
+        (0, 4, 1.0),
+        (1, 1, 1.0),
+        (0, 1, -1.0),
+        (0, 1, f64::NAN),
+        (1, 2, 1.0),
+    ] {
+        let changed = [other, rows[1]];
+        assert!(build_from_two_passes(&rows, &changed).is_err());
+        assert!(build_from_two_passes(&changed, &rows).is_err());
+    }
+    assert!(build_from_two_passes(&rows, &rows[..1]).is_err());
+    assert!(build_from_two_passes(&rows[..1], &rows).is_err());
+}
+
+#[test]
+fn triplet_replay_supplies_the_stored_edges_and_maximum() {
+    let first = [(0, 1, 1.0), (2, 3, 2.0)];
+    let second = [(3, 0, -0.0), (2, 1, 4.0)];
+    let graph = build_from_two_passes(&first, &second).unwrap();
+    assert_eq!(
+        graph.edges().collect::<Vec<_>>(),
+        [(0, 3, 0.0), (1, 2, 4.0)]
+    );
+    assert_eq!(graph.get(3, 0).to_bits(), 0);
+    assert_eq!(graph.max_distance(), 4.0);
+
+    let repeated = [(0, 1, 3.0), (1, 0, 3.0)];
+    let conflict = [(0, 1, 3.0), (1, 0, 4.0)];
+    assert!(build_from_two_passes(&repeated, &conflict).is_err());
+}
+
+#[test]
+fn triplet_iteration_rejects_an_oversized_vertex_count() {
+    let result = SparseDistanceMatrix::from_triplet_iter(usize::MAX, std::iter::empty());
+    let message = result.unwrap_err().to_string();
+    if cfg!(target_pointer_width = "32") {
+        assert!(message.contains("offsets"));
+    } else {
+        assert!(message.contains("at most"));
+    }
+}
+
+#[test]
+fn sparse_conversion_checks_the_threshold() {
+    let distances = DistanceMatrix::from_condensed(vec![0.0]).unwrap();
+    for threshold in [f64::NAN, f64::NEG_INFINITY, -1.0] {
+        assert!(distances.to_sparse_at(threshold).is_err());
+    }
+    for threshold in [0.0, -0.0] {
+        assert_eq!(distances.to_sparse_at(threshold).unwrap().num_edges(), 1);
+    }
+}
+
+#[test]
 fn scaled_norm_survives_extreme_magnitudes() {
     let d = DistanceMatrix::from_points(&[vec![0.0], vec![1e200]]).unwrap();
     assert_eq!(d.get(0, 1), 1e200);
@@ -275,4 +358,20 @@ fn scaled_norm_survives_extreme_magnitudes() {
     assert_eq!(d.get(0, 1), 1e-200);
     let d = DistanceMatrix::from_points(&[vec![3e200, 0.0], vec![0.0, 4e200]]).unwrap();
     assert!((d.get(0, 1) / 5e200 - 1.0).abs() < 1e-15);
+}
+
+#[test]
+fn condensed_lengths_count_all_pairs_even_when_storage_is_sparse() {
+    use super::super::construction::condensed_size;
+
+    assert_eq!(condensed_size(0).unwrap(), 1);
+    for n in [3, 64, 65_536, u32::MAX as usize] {
+        let pairs = (n as u128) * (n - 1) as u128 / 2;
+        if let Ok(pairs) = usize::try_from(pairs) {
+            assert_eq!(condensed_size(pairs).unwrap(), n);
+            assert!(condensed_size(pairs - 1).is_err());
+            assert!(condensed_size(pairs + 1).is_err());
+        }
+    }
+    assert!(condensed_size(usize::MAX).is_err());
 }

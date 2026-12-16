@@ -39,3 +39,31 @@ impl UnionFind {
         }
     }
 }
+
+/// Emit positive join weights in order and one infinite death per remaining component.
+pub(crate) fn kruskal(
+    mut components: usize,
+    mut edges: Vec<(f64, u32, u32)>,
+    mut emit: impl FnMut(f64),
+) {
+    edges.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let mut forest = UnionFind::new(components);
+    for (weight, u, v) in edges {
+        let u = forest.find(u as usize);
+        let v = forest.find(v as usize);
+        if u == v {
+            continue;
+        }
+        forest.link(u, v);
+        components -= 1;
+        if weight > 0.0 {
+            emit(weight);
+        }
+        if components == 1 {
+            break;
+        }
+    }
+    for _ in 0..components {
+        emit(f64::INFINITY);
+    }
+}

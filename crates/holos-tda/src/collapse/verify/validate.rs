@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
-use super::super::{CollapseCertificate, CollapseCompleteness, CollapseObjective};
+use super::super::CollapseCertificate;
 use super::model::{VerifyError, fail};
-use super::replay::replay_version;
+use super::replay::replay_serial;
 use super::witness::edge_removable;
 use crate::SparseDistanceMatrix;
 
@@ -14,7 +14,7 @@ pub(super) fn verify_common(
     matrix: &SparseDistanceMatrix,
     cert: &CollapseCertificate,
 ) -> Result<(), VerifyError> {
-    let version = check_version_metadata(cert)?;
+    check_version(cert)?;
     check_header(n, requested, input_edges, matrix, cert)?;
     let terminal = terminal_level(resolved, input_edges);
     if cert.terminal_level().to_bits() != terminal.to_bits() {
@@ -27,79 +27,17 @@ pub(super) fn verify_common(
         ));
     }
     let mut adjacency = input_adjacency(n, input_edges);
-    replay_version(version, &mut adjacency, n, terminal, cert)?;
+    replay_serial(&mut adjacency, n, terminal, cert)?;
     check_output(&adjacency, matrix)?;
-    check_fixed_point(&adjacency, terminal, cert)
+    check_fixed_point(&adjacency, terminal)
 }
 
-fn check_version_metadata(cert: &CollapseCertificate) -> Result<u32, VerifyError> {
+fn check_version(cert: &CollapseCertificate) -> Result<(), VerifyError> {
     let version = cert.algorithm_version();
-    if !(1..=3).contains(&version) {
+    if version != 1 {
         return Err(fail(
             None,
-            format!("unsupported algorithm version {version} (expected 1, 2, or 3)"),
-        ));
-    }
-    match version {
-        1 | 2 => check_fixed_schedule_metadata(version, cert)?,
-        3 => check_adaptive_metadata(cert)?,
-        _ => unreachable!(),
-    }
-    Ok(version)
-}
-
-fn check_fixed_schedule_metadata(
-    version: u32,
-    cert: &CollapseCertificate,
-) -> Result<(), VerifyError> {
-    if cert.objective().is_some()
-        || cert.completeness() != CollapseCompleteness::CompleteFixedPoint
-        || cert.work_limit().is_some()
-        || cert.work_used() != 0
-    {
-        return Err(fail(
-            None,
-            format!("algorithm version {version} carries version 3 schedule metadata"),
-        ));
-    }
-    Ok(())
-}
-
-fn check_adaptive_metadata(cert: &CollapseCertificate) -> Result<(), VerifyError> {
-    if !matches!(
-        cert.objective(),
-        Some(CollapseObjective::H1 | CollapseObjective::H2)
-    ) {
-        return Err(fail(None, "algorithm version 3 has no collapse objective"));
-    }
-    if let Some(limit) = cert.work_limit() {
-        if cert.work_used() > limit {
-            return Err(fail(
-                None,
-                format!(
-                    "adaptive work used {} exceeds its limit {limit}",
-                    cert.work_used()
-                ),
-            ));
-        }
-    }
-    if cert.completeness() == CollapseCompleteness::BudgetLimited {
-        check_budget_limit(cert)?;
-    }
-    Ok(())
-}
-
-fn check_budget_limit(cert: &CollapseCertificate) -> Result<(), VerifyError> {
-    let Some(limit) = cert.work_limit() else {
-        return Err(fail(None, "budget-limited certificate has no work limit"));
-    };
-    if cert.work_used() != limit {
-        return Err(fail(
-            None,
-            format!(
-                "budget-limited certificate used {} work units, expected its limit {limit}",
-                cert.work_used()
-            ),
+            format!("unknown algorithm version {version} (expected 1)"),
         ));
     }
     Ok(())
@@ -215,50 +153,37 @@ fn check_output(
     adjacency: &[BTreeMap<usize, f64>],
     matrix: &SparseDistanceMatrix,
 ) -> Result<(), VerifyError> {
-    let mut live: BTreeMap<(usize, usize), f64> = BTreeMap::new();
-    for (u, list) in adjacency.iter().enumerate() {
-        for (&v, &d) in list {
-            if u < v {
-                live.insert((u, v), d);
-            }
-        }
-    }
     for (u, v, d) in matrix.edges() {
-        match live.remove(&(u, v)) {
-            None => {
-                return Err(fail(
-                    None,
-                    format!("output matrix has extra edge ({u}, {v})"),
-                ));
-            }
-            Some(r) if r.to_bits() != d.to_bits() => {
-                return Err(fail(
-                    None,
-                    format!(
-                        "output edge ({u}, {v}) value mismatch: replay keeps {r}, matrix has {d}"
-                    ),
-                ));
-            }
-            Some(_) => {}
+        let &replay = adjacency[u]
+            .get(&v)
+            .ok_or_else(|| fail(None, format!("output matrix has extra edge ({u}, {v})")))?;
+        if replay.to_bits() != d.to_bits() {
+            return Err(fail(
+                None,
+                format!(
+                    "output edge ({u}, {v}) value mismatch: replay keeps {replay}, matrix has {d}"
+                ),
+            ));
         }
     }
-    if let Some((&(u, v), _)) = live.iter().next() {
-        return Err(fail(
-            None,
-            format!("output matrix is missing edge ({u}, {v})"),
-        ));
+    // Every output edge is present. Replay stores each edge in both rows.
+    if adjacency.iter().map(BTreeMap::len).sum::<usize>() == 2 * matrix.num_edges() {
+        return Ok(());
+    }
+    for (u, list) in adjacency.iter().enumerate() {
+        for &v in list.keys() {
+            if u < v && !matrix.get(u, v).is_finite() {
+                return Err(fail(
+                    None,
+                    format!("output matrix is missing edge ({u}, {v})"),
+                ));
+            }
+        }
     }
     Ok(())
 }
 
-fn check_fixed_point(
-    adjacency: &[BTreeMap<usize, f64>],
-    terminal: f64,
-    cert: &CollapseCertificate,
-) -> Result<(), VerifyError> {
-    if cert.completeness() != CollapseCompleteness::CompleteFixedPoint {
-        return Ok(());
-    }
+fn check_fixed_point(adjacency: &[BTreeMap<usize, f64>], terminal: f64) -> Result<(), VerifyError> {
     for (u, list) in adjacency.iter().enumerate() {
         for (&v, &distance) in list {
             if u < v && edge_removable(adjacency, u, v, distance, terminal) {

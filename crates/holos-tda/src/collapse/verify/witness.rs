@@ -144,10 +144,21 @@ pub(super) fn check_witnesses(
     check_witness_metadata(n, terminal, k, segments)?;
     check_witness_order(k, segments)?;
     let cands = candidates(adj, u, v, a, terminal);
-    let crits = critical_values(a, &cands);
-    check_witness_starts(k, segments, &crits)?;
-    for &critical in &crits {
-        check_witness_at_level(adj, k, edge, &cands, segments, critical)?;
+    check_witness_starts(k, a, segments, &cands)?;
+    let mut previous = None;
+    for (index, &(start, apex)) in segments.iter().enumerate() {
+        check_active_apex(adj, k, edge, &cands, apex, start)?;
+        check_segment_selection(adj, k, edge, &cands, previous, apex, start)?;
+
+        // Once the apex reaches a vertex, it keeps reaching it. Only new
+        // candidates can break domination before the next segment starts.
+        let end = segments.get(index + 1).map_or(f64::INFINITY, |next| next.0);
+        let entering = cands
+            .iter()
+            .copied()
+            .filter(|&(_, birth)| start < birth && birth < end);
+        check_apex_domination(adj, k, apex, entering)?;
+        previous = Some(apex);
     }
     Ok(())
 }
@@ -212,9 +223,15 @@ fn check_witness_order(step: usize, segments: &[(f64, usize)]) -> Result<(), Ver
 
 fn check_witness_starts(
     step: usize,
+    edge_value: f64,
     segments: &[(f64, usize)],
-    critical_values: &[f64],
+    candidates: &[(usize, f64)],
 ) -> Result<(), VerifyError> {
+    // The header already matches the first start to the edge value.
+    if segments.len() == 1 {
+        return Ok(());
+    }
+    let critical_values = critical_values(edge_value, candidates);
     if segments.len() > critical_values.len() {
         return Err(fail(
             Some(step),
@@ -225,55 +242,16 @@ fn check_witness_starts(
             ),
         ));
     }
-    for &(s, _) in segments {
-        if !critical_values
-            .iter()
-            .any(|&critical| critical.to_bits() == s.to_bits())
+    for &(s, _) in &segments[1..] {
+        if critical_values
+            .binary_search_by(|critical| critical.total_cmp(&s))
+            .is_err()
         {
             return Err(fail(
                 Some(step),
                 format!("witness segment start {s} is not a critical value of the current graph"),
             ));
         }
-    }
-    Ok(())
-}
-
-fn active_witness(segments: &[(f64, usize)], critical: f64) -> Option<(usize, f64, usize)> {
-    segments
-        .iter()
-        .enumerate()
-        .take_while(|entry| entry.1.0 <= critical)
-        .last()
-        .map(|(index, &(start, apex))| (index, start, apex))
-}
-
-fn check_witness_at_level(
-    adj: &[BTreeMap<usize, f64>],
-    step: usize,
-    edge: (usize, usize, f64),
-    candidates: &[(usize, f64)],
-    segments: &[(f64, usize)],
-    critical: f64,
-) -> Result<(), VerifyError> {
-    let Some((segment_index, segment_start, apex)) = active_witness(segments, critical) else {
-        return Err(fail(
-            Some(step),
-            format!("no witness segment is active at critical value {critical}"),
-        ));
-    };
-    check_active_apex(adj, step, edge, candidates, apex, critical)?;
-    if segment_start.to_bits() == critical.to_bits() {
-        check_segment_selection(
-            adj,
-            step,
-            edge,
-            candidates,
-            segments,
-            segment_index,
-            apex,
-            critical,
-        )?;
     }
     Ok(())
 }
@@ -308,44 +286,48 @@ fn check_active_apex(
             format!("apex {apex} enters at {birth}, after critical value {critical}"),
         ));
     }
-    check_apex_domination(adj, step, candidates, apex, critical)
+    let active = candidates
+        .iter()
+        .filter(|&&(_, birth)| birth <= critical)
+        .map(|&(vertex, _)| (vertex, critical));
+    check_apex_domination(adj, step, apex, active)
 }
 
 fn check_apex_domination(
     adj: &[BTreeMap<usize, f64>],
     step: usize,
-    candidates: &[(usize, f64)],
     apex: usize,
-    critical: f64,
+    checks: impl Iterator<Item = (usize, f64)>,
 ) -> Result<(), VerifyError> {
-    for &(vertex, birth) in candidates {
-        let distance = edge_value(adj, apex, vertex);
-        if birth <= critical && distance > critical {
-            return Err(fail(
-                Some(step),
-                format!(
-                    "apex {apex} does not dominate at critical value {critical}: f({apex}, {vertex}) = {distance}"
-                ),
-            ));
-        }
+    // Both iterators preserve vertex order. `min_by` keeps the first tie.
+    let failure = checks
+        .filter_map(|(vertex, critical)| {
+            let distance = edge_value(adj, apex, vertex);
+            (distance > critical).then_some((critical, vertex, distance))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0));
+    if let Some((critical, vertex, distance)) = failure {
+        return Err(fail(
+            Some(step),
+            format!(
+                "apex {apex} does not dominate at critical value {critical}: f({apex}, {vertex}) = {distance}"
+            ),
+        ));
     }
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn check_segment_selection(
     adj: &[BTreeMap<usize, f64>],
     step: usize,
     edge: (usize, usize, f64),
     candidates: &[(usize, f64)],
-    segments: &[(f64, usize)],
-    segment_index: usize,
+    previous: Option<usize>,
     apex: usize,
     critical: f64,
 ) -> Result<(), VerifyError> {
     let (u, v, value) = edge;
-    if segment_index > 0 {
-        let previous_apex = segments[segment_index - 1].1;
+    if let Some(previous_apex) = previous {
         if vertex_dominates(adj, u, v, value, candidates, previous_apex, critical) {
             return Err(fail(
                 Some(step),

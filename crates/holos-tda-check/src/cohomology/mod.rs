@@ -1,6 +1,5 @@
 mod complex;
 mod continuation;
-mod linear;
 mod space;
 
 pub(crate) use continuation::{ContinuationKind, continuation};

@@ -1,6 +1,13 @@
 use std::collections::BTreeMap;
 
-use crate::ProofBar;
+use crate::{ProofBar, ProofError};
+
+pub(super) fn compare_bars(left: &ProofBar, right: &ProofBar) -> std::cmp::Ordering {
+    left.dimension
+        .cmp(&right.dimension)
+        .then(left.birth.total_cmp(&right.birth))
+        .then(left.death.total_cmp(&right.death))
+}
 
 pub(crate) struct DecodedExplicit {
     pub(crate) max_homology_dimension: usize,
@@ -12,10 +19,27 @@ pub(crate) struct DecodedExplicit {
     pub(crate) change_terms: usize,
 }
 
-#[derive(Clone)]
+#[derive(Debug)]
 pub(crate) struct Simplex {
     pub(crate) vertices: Vec<usize>,
     pub(crate) grade: f64,
+}
+
+impl Simplex {
+    pub(crate) fn try_for_each_face(
+        &self,
+        scratch: &mut Vec<usize>,
+        mut visit: impl FnMut(usize, &[usize]) -> Result<(), ProofError>,
+    ) -> Result<(), ProofError> {
+        scratch.clear();
+        scratch.extend_from_slice(&self.vertices[1..]);
+        visit(0, scratch)?;
+        for (index, &vertex) in self.vertices[..scratch.len()].iter().enumerate() {
+            scratch[index] = vertex;
+            visit(index + 1, scratch)?;
+        }
+        Ok(())
+    }
 }
 
 pub(crate) struct ChangeColumn {
@@ -27,7 +51,7 @@ pub(crate) struct Term {
     pub(crate) coefficient: u32,
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub(crate) struct SparseColumn(pub(crate) BTreeMap<usize, u64>);
 
 impl SparseColumn {
@@ -37,10 +61,8 @@ impl SparseColumn {
         }
     }
 
-    pub(crate) fn pivot(&self) -> Option<(usize, u64)> {
-        self.0
-            .last_key_value()
-            .map(|(&index, &coefficient)| (index, coefficient))
+    pub(crate) fn pivot(&self) -> Option<usize> {
+        self.0.last_key_value().map(|(&index, _)| index)
     }
 
     pub(crate) fn add_scaled(&mut self, source: &Self, factor: u64, modulus: u64) {

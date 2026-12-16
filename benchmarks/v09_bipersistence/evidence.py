@@ -6,10 +6,15 @@ import hashlib
 import json
 import re
 import subprocess
+from collections.abc import Iterable
+from itertools import product
 from pathlib import Path
 from typing import Any
 
-from .data import GraphCase
+from .data import Edge, GraphCase
+from .execution_support import require_success
+
+EXPECTED_MODULUS = 47
 
 PRODUCER_RE = re.compile(
     r"wrote degree-Rips H1 module with (?P<nodes>\d+) nodes, "
@@ -67,6 +72,38 @@ def parse_report(path: Path, name: str) -> dict[str, Any]:
     return report
 
 
+def parse_edges(rows: Iterable[str]) -> list[Edge]:
+    """Read vertex labels and binary64 weights from sparse triplets."""
+
+    edges = []
+    for row in rows:
+        try:
+            u, v, weight = row.split()
+            edges.append((int(u), int(v), float(weight)))
+        except ValueError as error:
+            raise RuntimeError(f"invalid source edge {row!r}") from error
+    return edges
+
+
+def validate_source(
+    checker: Path, artifact: Path, vertices: int, edges: Iterable[Edge]
+) -> None:
+    """Compare the checked graph with the input, including isolated vertices."""
+
+    completed = subprocess.run(
+        [str(checker), str(artifact), "--emit", "source"],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    require_success(completed, "holos-check --emit source")
+    header, _, rows = completed.stdout.partition("\n")
+    if header != f"# vertex-count {vertices}":
+        raise RuntimeError(f"{artifact.name} has the wrong source vertex count")
+    if parse_edges(rows.splitlines()) != sorted(edges):
+        raise RuntimeError(f"{artifact.name} source edges differ from the input")
+
+
 def validate_evidence(
     case: GraphCase,
     producer: dict[str, int],
@@ -75,67 +112,64 @@ def validate_evidence(
 ) -> None:
     """Check all frozen axes, counts, claims, and region coordinates."""
 
-    _validate_producer(case, producer)
-    _validate_checker(case, checker)
-    _validate_report(case, report)
-
-
-def _validate_producer(case: GraphCase, producer: dict[str, int]) -> None:
-    expected = {
-        "nodes": case.expected_nodes,
+    claims = {
         "covers": case.expected_cover_maps,
         "rectangles": len(case.rectangles),
         "regions": len(case.regions),
         "atlases": int(case.class_selection is not None),
         "circular": int(case.circular),
     }
-    for key, value in expected.items():
-        if producer[key] != value:
-            raise RuntimeError(
-                f"case {case.name}: producer reported {key}={producer[key]}, "
-                f"expected {value}"
-            )
-
-
-def _validate_checker(case: GraphCase, checker: dict[str, int]) -> None:
-    if checker["scales"] != len(case.scales) or checker["densities"] != len(
-        case.minimum_degrees
-    ):
-        raise RuntimeError(f"case {case.name}: checker reported the wrong grid shape")
-    if checker["covers"] != case.expected_cover_maps:
-        raise RuntimeError(f"case {case.name}: checker reported the wrong cover count")
-    if checker["rectangles"] != len(case.rectangles):
-        raise RuntimeError(
-            f"case {case.name}: checker reported the wrong rectangle count"
-        )
-    if checker["regions"] != len(case.regions):
-        raise RuntimeError(f"case {case.name}: checker reported the wrong region count")
-    if checker["atlases"] != int(case.class_selection is not None):
-        raise RuntimeError(f"case {case.name}: checker reported the wrong atlas count")
-    if checker["circular"] != int(case.circular):
-        raise RuntimeError(f"case {case.name}: checker reported the wrong family count")
-
-
-def _validate_report(case: GraphCase, report: dict[str, Any]) -> None:
-    _validate_report_axes(case, report)
+    _check_counts(case.name, "producer", producer, {"nodes": case.expected_nodes, **claims})
+    source = {
+        "modulus": EXPECTED_MODULUS,
+        "vertices": case.vertex_count,
+        "edges": len(case.edges),
+        "scales": len(case.scales),
+        "densities": len(case.minimum_degrees),
+        **claims,
+    }
+    _check_counts(case.name, "checker", checker, source)
+    validate_report_grid(case.name, report, case.scales, case.minimum_degrees)
     _validate_report_counts(case, report)
     _validate_report_regions(case, report)
 
 
-def _validate_report_axes(case: GraphCase, report: dict[str, Any]) -> None:
-    if report.get("scales") != list(case.scales):
+def _check_counts(
+    name: str, tool: str, observed: dict[str, int], expected: dict[str, int]
+) -> None:
+    for key, value in expected.items():
+        if observed[key] != value:
+            raise RuntimeError(
+                f"case {name}: {tool} reported {key}={observed[key]}, expected {value}"
+            )
+
+
+def validate_report_grid(
+    name: str,
+    report: dict[str, Any],
+    scales: tuple[float, ...],
+    minimum_degrees: tuple[int, ...],
+) -> None:
+    """Check the field, axes, and order of the reported node ranks."""
+
+    if report.get("modulus") != EXPECTED_MODULUS:
         raise RuntimeError(
-            f"case {case.name}: report scales differ from the frozen grid"
+            f"case {name}: report modulus differs from the frozen value "
+            f"{EXPECTED_MODULUS}"
         )
-    if report.get("minimum_degrees") != list(case.minimum_degrees):
-        raise RuntimeError(
-            f"case {case.name}: report degrees differ from the frozen grid"
-        )
+    if report.get("scales") != list(scales):
+        raise RuntimeError(f"case {name}: report scales differ from the frozen grid")
+    if report.get("minimum_degrees") != list(minimum_degrees):
+        raise RuntimeError(f"case {name}: report degrees differ from the frozen grid")
+    grades = [
+        (node.get("scale_index"), node.get("density_index"))
+        for node in report.get("nodes", [])
+    ]
+    if grades != list(product(range(len(scales)), range(len(minimum_degrees)))):
+        raise RuntimeError(f"case {name}: report nodes differ from the frozen grid")
 
 
 def _validate_report_counts(case: GraphCase, report: dict[str, Any]) -> None:
-    if len(report.get("nodes", [])) != case.expected_nodes:
-        raise RuntimeError(f"case {case.name}: report omitted grid nodes")
     if len(report.get("rectangles", [])) != len(case.rectangles):
         raise RuntimeError(f"case {case.name}: report omitted rectangle ranks")
     if len(report.get("regions", [])) != len(case.regions):
@@ -157,13 +191,12 @@ def _validate_report_regions(case: GraphCase, report: dict[str, Any]) -> None:
 
 
 def reject_corruption(checker: Path, artifact: Path, directory: Path) -> bool:
-    """Flip a payload byte and require independent verification to fail."""
+    """Flip one bit in the last payload byte and require a digest error."""
 
     data = bytearray(artifact.read_bytes())
     if len(data) <= 32:
         raise RuntimeError("artifact is too short for a payload corruption test")
-    offset = len(data) - 33
-    data[offset] ^= 1
+    data[-33] ^= 1
     corrupted = directory / "corrupted.holosbp"
     corrupted.write_bytes(data)
     completed = subprocess.run(
@@ -172,11 +205,19 @@ def reject_corruption(checker: Path, artifact: Path, directory: Path) -> bool:
         capture_output=True,
         check=False,
     )
-    if completed.returncode == 0:
-        raise RuntimeError(
-            "independent checker accepted a deliberately corrupted artifact"
-        )
+    require_rejection(completed, "holos proof: bipersistence artifact digest differs from its content")
     return True
+
+
+def require_rejection(result: subprocess.CompletedProcess, expected: str) -> str:
+    """Require the expected proof error and no output from a failed check."""
+    message = result.stderr.strip()
+    if result.returncode != 1 or result.stdout or message != expected:
+        raise RuntimeError(
+            f"expected {expected!r}, got exit code {result.returncode}, "
+            f"stdout {result.stdout!r}, and stderr {result.stderr!r}"
+        )
+    return message
 
 
 def sha256(path: Path) -> str:

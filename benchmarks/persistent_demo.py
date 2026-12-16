@@ -25,14 +25,13 @@ import math
 import os
 import platform
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
 from typing import Optional
 
-import holos_tda
-
-from v09_bipersistence.evidence import sha256
+from v09_bipersistence.evidence import require_rejection, sha256
 
 
 MODULUS = 47
@@ -68,9 +67,8 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--checker",
-        type=Path,
-        default=Path(os.environ.get("HOLOS_CHECK_BIN", "target/release/holos-check")),
-        help="independent holos-check executable",
+        default=os.environ.get("HOLOS_CHECK_BIN", "target/release/holos-check"),
+        help="path to holos-check or an executable name on PATH",
     )
     parser.add_argument(
         "--output",
@@ -126,6 +124,8 @@ def class_selector(classes: list[dict], target: dict) -> tuple[int, int]:
 
 
 def build_artifacts(classes: list[dict], target: dict) -> tuple[dict, dict]:
+    import holos_tda
+
     space_index, basis_index = class_selector(classes, target)
     class_result = holos_tda.persistent_class_sparse(
         VERTEX_COUNT,
@@ -133,7 +133,7 @@ def build_artifacts(classes: list[dict], target: dict) -> tuple[dict, dict]:
         max_dim=1,
         threshold=THRESHOLD,
         modulus=MODULUS,
-        threads=1,
+        n_jobs=1,
         space_index=space_index,
         basis_index=basis_index,
     )
@@ -156,12 +156,12 @@ def build_artifacts(classes: list[dict], target: dict) -> tuple[dict, dict]:
 
 
 def check_artifact(checker: Path, path: Path) -> str:
-    returncode, response = run_checker(checker, path)
-    if returncode != 0:
+    result = run_checker(checker, path)
+    if result.returncode != 0:
         raise RuntimeError(
-            f"holos-check rejected {path}:\n{response}"
+            f"holos-check rejected {path}:\n{result.stderr or result.stdout}"
         )
-    return response
+    return result.stdout.strip()
 
 
 def write_phase(path: Path, phase: list[float]) -> None:
@@ -735,30 +735,31 @@ def mutate_divisibility(data: bytearray, view: dict) -> dict:
     return {"offset": view["divisibility_offset"], "old": old, "new": new}
 
 
-def run_checker(checker: Path, path: Path) -> tuple[int, str]:
-    completed = subprocess.run(
-        [str(checker), str(path)], capture_output=True, text=True, check=False
-    )
-    response = "\n".join(
-        part.strip() for part in (completed.stdout, completed.stderr) if part.strip()
-    )
-    return completed.returncode, response
+EXPECTED_INTEGRITY_RESPONSES = {
+    ".hspc": "holos proof: persistent-class digest differs from its content",
+    ".hsph": "holos proof: persistent-coordinate digest differs from its content",
+}
+EXPECTED_SEMANTIC_RESPONSES = {
+    "wrong_birth": "holos proof: persistent-class interval is absent from replay",
+    "wrong_death": "holos proof: persistent-class interval is absent from replay",
+    "source_endpoint": "holos proof: persistent-class interval is absent from replay",
+    "vertex_binding": "holos proof: persistent-class critical pair is absent from its group",
+    "cycle_orientation": "holos proof: persistent-class birth cycle is not closed",
+    "wrong_field": "holos proof: persistent-class birth cycle is not closed",
+    "changed_active_source_weight": "holos proof: persistent-class interval is absent from replay",
+    "broken_bounding_chain": "holos proof: persistent-class bounding-chain boundary differs from its cycle",
+    "inactive_cochain_term": "holos proof: persistent-class group identifier differs from replay",
+    "other_bar_cochain": "holos proof: persistent-class group identifier differs from replay",
+    "mixed_cochain": "holos proof: persistent-class group identifier differs from replay",
+    "coordinate_potential": "holos proof: persistent-coordinate relative residual 0.5 exceeds 0.0000000001",
+    "coordinate_integral_lift": "holos proof: circular integer lift has the wrong field reduction",
+    "coordinate_field_multiplier": "holos proof: circular integer lift has the wrong field reduction",
+    "coordinate_divisibility": "holos proof: persistent-coordinate integral divisibility is wrong",
+}
 
 
-def require_mutation_rejection(
-    returncode: int, response: str, mutation_type: str, rejection: str
-) -> None:
-    if returncode == 0:
-        raise RuntimeError(f"checker accepted {rejection} mutation {mutation_type}")
-    if not response:
-        raise RuntimeError(f"checker gave no response for mutation {mutation_type}")
-    if rejection == "semantic" and any(
-        word in response.lower()
-        for word in ("digest", "truncated", "unsupported", "canonical")
-    ):
-        raise RuntimeError(
-            f"checker rejected {mutation_type} before semantics: {response}"
-        )
+def run_checker(checker: Path, path: Path) -> subprocess.CompletedProcess:
+    return subprocess.run([str(checker), str(path)], capture_output=True, text=True)
 
 
 def rejected_mutation_record(
@@ -776,8 +777,14 @@ def rejected_mutation_record(
     destination = directory / "mutations" / artifact.stem / f"{mutation_type}{suffix}"
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_bytes(mutated)
-    returncode, response = run_checker(checker, destination)
-    require_mutation_rejection(returncode, response, mutation_type, rejection)
+    result = run_checker(checker, destination)
+    if rejection == "integrity":
+        expected = EXPECTED_INTEGRITY_RESPONSES[artifact.suffix]
+    elif rejection == "semantic":
+        expected = EXPECTED_SEMANTIC_RESPONSES[mutation_type]
+    else:
+        raise ValueError(f"unknown rejection type {rejection}")
+    response = require_rejection(result, expected)
     return {
         "type": mutation_type,
         "artifact": artifact.name,
@@ -788,7 +795,7 @@ def rejected_mutation_record(
         "mutated_payload_digest": stored_payload_digest(mutated),
         "digest_resealed": digest_resealed,
         "rejection": rejection,
-        "checker_returncode": returncode,
+        "checker_returncode": result.returncode,
         "checker_response": response,
         "details": details,
     }
@@ -1129,6 +1136,8 @@ def bar_record(dimension, birth, death) -> dict:
 
 
 def execution_identity(checker: Path) -> dict:
+    import holos_tda
+
     module_path = getattr(holos_tda, "__file__", None)
     producer = {
         "package": "holos-tda",
@@ -1149,10 +1158,13 @@ def execution_identity(checker: Path) -> dict:
 
 
 def main() -> None:
+    import holos_tda
+
     options = parse_args()
-    checker = options.checker
-    if not checker.is_file() or not os.access(checker, os.X_OK):
-        raise RuntimeError(f"checker is not executable: {checker}")
+    located = shutil.which(options.checker)
+    if located is None:
+        raise RuntimeError(f"checker is not executable: {options.checker}")
+    checker = Path(located).absolute()
     options.output.mkdir(parents=True, exist_ok=True)
     source = options.output / "source.sparse"
     write_source(source)
@@ -1162,7 +1174,7 @@ def main() -> None:
         max_dim=1,
         threshold=THRESHOLD,
         modulus=MODULUS,
-        threads=1,
+        n_jobs=1,
     )
     selected = select_classes(bars, classes)
     selected_rows = []

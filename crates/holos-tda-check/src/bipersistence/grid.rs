@@ -1,6 +1,4 @@
-use crate::ProofError;
-
-use super::claims::WeightedEdge;
+use crate::{PersistentSourceEdge, ProofError};
 
 pub(crate) fn validate_axes(
     vertex_count: usize,
@@ -52,7 +50,7 @@ fn is_canonical_density_axis(vertex_count: usize, minimum_degrees: &[usize]) -> 
 
 pub(crate) fn degree_table(
     vertex_count: usize,
-    edges: &[WeightedEdge],
+    edges: &[PersistentSourceEdge],
     scales: &[f64],
 ) -> Vec<Vec<usize>> {
     scales
@@ -60,7 +58,7 @@ pub(crate) fn degree_table(
         .map(|&scale| {
             let mut degrees = vec![0usize; vertex_count];
             for edge in edges {
-                if f64::from_bits(edge.value_bits) <= scale {
+                if edge.value <= scale {
                     degrees[edge.u] += 1;
                     degrees[edge.v] += 1;
                 }

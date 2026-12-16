@@ -1,4 +1,5 @@
 use super::*;
+
 use crate::{RipsParams, SparseDistanceMatrix, rips_persistence_sparse};
 
 fn cross_polytope(pairs: usize) -> SparseDistanceMatrix {
@@ -45,6 +46,18 @@ fn h0_basis_counts_components() {
 }
 
 #[test]
+fn reduced_kernel_matches_reference_on_an_octahedron_with_a_filling() {
+    let mut edges: Vec<_> = cross_polytope(3).edges().collect();
+    edges.push((0, 1, 2.0));
+    let graph = SparseDistanceMatrix::from_triplets(6, &edges).unwrap();
+    for scale in [1.0, 2.0] {
+        for modulus in [2, 3, 5] {
+            super::basis_tests::assert_matches_reference(&graph, 2, scale, modulus);
+        }
+    }
+}
+
+#[test]
 fn restriction_map_uses_canonical_quotient_coordinates() {
     let subgraph = SparseDistanceMatrix::from_triplets(4, &[(0, 1, 1.0), (2, 3, 1.0)]).unwrap();
     let containing =
@@ -52,13 +65,24 @@ fn restriction_map_uses_canonical_quotient_coordinates() {
     let source = cohomology_space(&containing, 0, 1.0, 5, CohomologyLimits::default()).unwrap();
     let target = cohomology_space(&subgraph, 0, 1.0, 5, CohomologyLimits::default()).unwrap();
     let restriction = cohomology_restriction(&containing, &source, &subgraph, &target).unwrap();
-    assert_eq!(restriction.rank, 1);
-    assert_eq!(restriction.columns.len(), 1);
-    assert_eq!(restriction.columns[0].image.len(), 2);
+    assert_eq!(restriction.source_space(), source.id());
+    assert_eq!(restriction.target_space(), target.id());
+    assert_eq!(restriction.dimension(), source.dimension());
+    assert_eq!(restriction.scale(), source.scale());
+    assert_eq!(restriction.modulus(), source.modulus());
+    assert_eq!(restriction.rank(), 1);
+    assert_eq!(restriction.columns().len(), 1);
+    let column = &restriction.columns()[0];
+    assert_eq!(column.source, source.basis()[0].id);
+    assert_eq!(column.image.len(), 2);
+    for (term, class) in column.image.iter().zip(target.basis()) {
+        assert_eq!(term.class, class.id);
+        assert_eq!(term.coefficient, 1);
+    }
 
     let identity = cohomology_restriction(&subgraph, &target, &subgraph, &target).unwrap();
-    assert_eq!(identity.rank, 2);
-    assert_eq!(identity.columns.len(), 2);
+    assert_eq!(identity.rank(), 2);
+    assert_eq!(identity.columns().len(), 2);
     assert!(
         identity
             .image_contains(&target, target.basis()[0].id)
@@ -86,7 +110,9 @@ fn identity_is_an_isomorphism_and_a_filled_sphere_dies() {
     assert_eq!(new.rank(), 0);
     let relation =
         cohomology_relation(&sphere, &old, &filled, &new, CohomologyLimits::default()).unwrap();
-    assert_eq!(relation.relation_rank, 0);
+    assert_eq!(relation.old_image_rank(), 1);
+    assert_eq!(relation.new_image_rank(), 0);
+    assert_eq!(relation.relation_rank(), 0);
     assert!(
         !relation
             .contains_old_class(&old, old.basis()[0].id)
@@ -107,14 +133,20 @@ fn relation_keeps_restriction_kernels() {
     let new = cohomology_space(&path, 1, 1.0, 5, CohomologyLimits::default()).unwrap();
     let relation =
         cohomology_relation(&cycle, &old, &path, &new, CohomologyLimits::default()).unwrap();
-    assert_eq!(relation.old_rank, 1);
-    assert_eq!(relation.new_rank, 0);
-    assert_eq!(relation.old_image_rank, 0);
-    assert_eq!(relation.old_kernel_rank, 1);
-    assert_eq!(relation.new_kernel_rank, 0);
-    assert_eq!(relation.relation_rank, 1);
-    assert_eq!(relation.basis[0].old.len(), 1);
-    assert!(relation.basis[0].new.is_empty());
+    assert_eq!(relation.old_space(), old.id());
+    assert_eq!(relation.new_space(), new.id());
+    assert_eq!(relation.dimension(), old.dimension());
+    assert_eq!(relation.scale(), old.scale());
+    assert_eq!(relation.modulus(), old.modulus());
+    assert_eq!(relation.old_rank(), 1);
+    assert_eq!(relation.new_rank(), 0);
+    assert_eq!(relation.old_image_rank(), 0);
+    assert_eq!(relation.new_image_rank(), 0);
+    assert_eq!(relation.old_kernel_rank(), 1);
+    assert_eq!(relation.new_kernel_rank(), 0);
+    assert_eq!(relation.relation_rank(), 1);
+    assert_eq!(relation.basis()[0].old.len(), 1);
+    assert!(relation.basis()[0].new.is_empty());
     assert!(
         relation
             .contains_old_class(&old, old.basis()[0].id)
@@ -145,9 +177,18 @@ fn continuation_classifies_every_affine_fiber_shape() {
     let old = cohomology_space(&cycle, 1, 1.0, 5, CohomologyLimits::default()).unwrap();
     let identity =
         cohomology_relation(&cycle, &old, &cycle, &old, CohomologyLimits::default()).unwrap();
-    let continued = cohomology_continuation(&old, &old, &identity, &[(0, 1)]).unwrap();
-    assert_eq!(continued.kind, CohomologyContinuationKind::Unique);
-    assert_eq!(continued.new.len(), 1);
+    for coefficient in 1..old.modulus() {
+        let selected = [(0, coefficient)];
+        let continued = cohomology_continuation(&old, &old, &identity, &selected).unwrap();
+        let expected = [CohomologyRelationTerm {
+            class: old.basis()[0].id,
+            coefficient,
+        }];
+        assert_eq!(continued.kind, CohomologyContinuationKind::Unique);
+        assert_eq!(continued.old, expected);
+        assert_eq!(continued.new, expected);
+        assert!(continued.ambiguity.is_empty());
+    }
 
     let path =
         SparseDistanceMatrix::from_triplets(8, &[(0, 1, 1.0), (1, 2, 1.0), (2, 3, 1.0)]).unwrap();
@@ -197,6 +238,12 @@ fn continuation_classifies_every_affine_fiber_shape() {
     .unwrap();
     let disjoint =
         cohomology_space(&disjoint_cycle, 1, 1.0, 5, CohomologyLimits::default()).unwrap();
+    for (source, target) in [(&old, &disjoint), (&disjoint, &old)] {
+        assert!(matches!(
+            cohomology_continuation(source, target, &identity, &[(0, 1)]),
+            Err(crate::Error::InvalidInput(_))
+        ));
+    }
     let ambiguous_relation = cohomology_relation(
         &cycle,
         &old,
@@ -281,6 +328,21 @@ fn malformed_continuation_relation_returns_invalid_input() {
     rank.relation_rank += 1;
     assert!(matches!(
         cohomology_continuation(&old, &old, &rank, &[(0, 1)]),
+        Err(crate::Error::InvalidInput(_))
+    ));
+
+    let mut rescaled = relation.clone();
+    rescaled.basis[0].new[0].coefficient = 2;
+    rescaled.basis[0].old[0].coefficient = 2;
+    assert!(matches!(
+        cohomology_continuation(&old, &old, &rescaled, &[(0, 1)]),
+        Err(crate::Error::InvalidInput(_))
+    ));
+
+    let mut missing_image = relation.clone();
+    missing_image.basis[0].new.clear();
+    assert!(matches!(
+        cohomology_continuation(&old, &old, &missing_image, &[(0, 1)]),
         Err(crate::Error::InvalidInput(_))
     ));
 
@@ -404,4 +466,21 @@ fn malformed_restriction_returns_invalid_input() {
         restriction.image_contains(&target, foreign.basis()[0].id),
         Err(crate::Error::InvalidInput(_))
     ));
+}
+
+#[test]
+fn relation_checks_new_limits_on_precomputed_spaces() {
+    let graph = cross_polytope(2);
+    let space = cohomology_space(&graph, 1, 1.0, 5, CohomologyLimits::default()).unwrap();
+    let relation = |max_vertices, max_dimension| {
+        let limits = CohomologyLimits {
+            max_vertices,
+            max_dimension,
+            ..CohomologyLimits::default()
+        };
+        cohomology_relation(&graph, &space, &graph, &space, limits)
+    };
+    relation(4, 1).unwrap();
+    assert!(relation(3, 1).is_err());
+    assert!(relation(4, 0).is_err());
 }

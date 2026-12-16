@@ -1,6 +1,8 @@
 //! Exact degree-Rips construction on a finite parameter grid.
 
-use crate::filtration::{FilteredSimplicialComplex, FlagComplexParams};
+use crate::filtration::{
+    FilteredSimplex, FilteredSimplicialComplex, FlagComplexParams, ScalarGrade,
+};
 use crate::{Error, Result, SparseDistanceMatrix};
 
 use super::{
@@ -14,7 +16,8 @@ pub struct DegreeRipsParams {
     ///
     /// The constructor materializes one additional simplex dimension.
     pub max_homology_dimension: usize,
-    /// Largest included edge weight. `None` includes every listed edge.
+    /// Largest included edge weight. With `None`, the critical grid includes
+    /// every listed edge. A supplied grid uses its last scale as the threshold.
     pub threshold: Option<f64>,
     /// Grid, birth, and simplex limits.
     pub limits: BifiltrationLimits,
@@ -39,6 +42,22 @@ pub struct DegreeRipsBifiltration {
     bifiltration: MulticriticalBifiltration,
 }
 
+pub(crate) struct DegreeRipsGrid<'a> {
+    input: &'a SparseDistanceMatrix,
+    params: DegreeRipsParams,
+    scales: Vec<f64>,
+    scale_bits: Vec<u64>,
+    minimum_degrees: Vec<usize>,
+}
+
+impl DegreeRipsGrid<'_> {
+    #[cfg(feature = "cli")]
+    pub(crate) fn axes(&self) -> (impl ExactSizeIterator<Item = f64> + '_, &[usize]) {
+        let scales = self.scale_bits.iter().copied().map(f64::from_bits);
+        (scales, &self.minimum_degrees)
+    }
+}
+
 impl DegreeRipsBifiltration {
     /// Construct degree-Rips from finite non-negative listed edge weights.
     ///
@@ -46,10 +65,17 @@ impl DegreeRipsBifiltration {
     /// `r`, restricted to vertices whose degree in that threshold graph is at
     /// least `k`.
     pub fn from_graph(input: &SparseDistanceMatrix, params: DegreeRipsParams) -> Result<Self> {
+        Self::from_grid(Self::critical_grid(input, params)?)
+    }
+
+    pub(crate) fn critical_grid(
+        input: &SparseDistanceMatrix,
+        params: DegreeRipsParams,
+    ) -> Result<DegreeRipsGrid<'_>> {
         let threshold = validate_degree_rips_params(input, params)?;
         let scales = degree_rips_scales(input, threshold, params.limits)?;
         let minimum_degrees = degree_levels(input.len());
-        Self::from_validated_grid(input, scales, minimum_degrees, params)
+        Self::validate_grid(input, scales, minimum_degrees, params)
     }
 
     /// Construct degree-Rips on one declared finite parameter grid.
@@ -64,16 +90,22 @@ impl DegreeRipsBifiltration {
         minimum_degrees: Vec<usize>,
         params: DegreeRipsParams,
     ) -> Result<Self> {
+        Self::from_grid(Self::declared_grid(input, scales, minimum_degrees, params)?)
+    }
+
+    pub(crate) fn declared_grid(
+        input: &SparseDistanceMatrix,
+        scales: Vec<f64>,
+        minimum_degrees: Vec<usize>,
+        params: DegreeRipsParams,
+    ) -> Result<DegreeRipsGrid<'_>> {
         let Some(&threshold) = scales.last() else {
             return Err(Error::InvalidInput(
                 "a degree-Rips grid needs at least one scale".into(),
             ));
         };
         validate_degree_rips_params(input, params)?;
-        if params
-            .threshold
-            .is_some_and(|value| value.to_bits() != threshold.to_bits())
-        {
+        if params.threshold.is_some_and(|value| value != threshold) {
             return Err(Error::InvalidInput(
                 "a degree-Rips grid threshold must equal its last scale".into(),
             ));
@@ -83,19 +115,36 @@ impl DegreeRipsBifiltration {
                 "a degree-Rips grid must include minimum degree zero".into(),
             ));
         }
-        Self::from_validated_grid(input, scales, minimum_degrees, params)
+        Self::validate_grid(input, scales, minimum_degrees, params)
     }
 
-    fn from_validated_grid(
+    fn validate_grid(
         input: &SparseDistanceMatrix,
         scales: Vec<f64>,
         minimum_degrees: Vec<usize>,
         params: DegreeRipsParams,
-    ) -> Result<Self> {
-        let threshold = *scales
-            .last()
-            .ok_or_else(|| Error::InvalidInput("a degree-Rips grid has no scale".into()))?;
-        let degrees = degree_table(input, &scales);
+    ) -> Result<DegreeRipsGrid<'_>> {
+        let scale_bits =
+            super::validate_axes(input.len(), &scales, &minimum_degrees, params.limits)?;
+        Ok(DegreeRipsGrid {
+            input,
+            params,
+            scales,
+            scale_bits,
+            minimum_degrees,
+        })
+    }
+
+    pub(crate) fn from_grid(grid: DegreeRipsGrid<'_>) -> Result<Self> {
+        let DegreeRipsGrid {
+            input,
+            params,
+            scales,
+            scale_bits,
+            minimum_degrees,
+        } = grid;
+        let threshold = f64::from_bits(*scale_bits.last().expect("a validated grid has a scale"));
+        let degrees = degree_events(input, &scales);
         let labels = (0..input.len()).collect::<Vec<_>>();
         let max_simplex_dimension = params
             .max_homology_dimension
@@ -118,13 +167,8 @@ impl DegreeRipsBifiltration {
                 dimension
                     .iter()
                     .map(|simplex| {
-                        let births = degree_rips_births(
-                            input,
-                            simplex.vertices(),
-                            &scales,
-                            &degrees,
-                            &minimum_degrees,
-                        )?;
+                        let births =
+                            degree_rips_births(simplex, &scales, &degrees, &minimum_degrees)?;
                         Ok(MulticriticalSimplex::new(
                             simplex.vertices().to_vec(),
                             births,
@@ -133,9 +177,9 @@ impl DegreeRipsBifiltration {
                     .collect::<Result<Vec<_>>>()
             })
             .collect::<Result<Vec<_>>>()?;
-        let bifiltration = MulticriticalBifiltration::new(
+        let bifiltration = MulticriticalBifiltration::from_axes(
             input.len(),
-            scales,
+            scale_bits,
             minimum_degrees,
             simplices,
             params.limits,
@@ -217,56 +261,49 @@ fn degree_levels(vertex_count: usize) -> Vec<usize> {
     (0..=vertex_count.saturating_sub(1)).rev().collect()
 }
 
-fn degree_table(input: &SparseDistanceMatrix, scales: &[f64]) -> Vec<Vec<usize>> {
-    scales
-        .iter()
-        .map(|&scale| {
-            let mut degrees = vec![0usize; input.len()];
-            for (u, v, value) in input.edges() {
-                if value <= scale {
-                    degrees[u] += 1;
-                    degrees[v] += 1;
-                }
-            }
-            degrees
-        })
-        .collect()
+// The kth incident edge gives the first scale at which a vertex has degree k.
+fn degree_events(input: &SparseDistanceMatrix, scales: &[f64]) -> Vec<Vec<usize>> {
+    let mut events = vec![Vec::new(); input.len()];
+    for (u, v, weight) in input.edges() {
+        let scale = scales.partition_point(|&value| value < weight);
+        if scale < scales.len() {
+            events[u].push(scale);
+            events[v].push(scale);
+        }
+    }
+    for row in &mut events {
+        row.sort_unstable();
+    }
+    events
 }
 
 fn degree_rips_births(
-    input: &SparseDistanceMatrix,
-    simplex: &[usize],
+    simplex: &FilteredSimplex<ScalarGrade>,
     scales: &[f64],
-    degrees: &[Vec<usize>],
+    events: &[Vec<usize>],
     minimum_degrees: &[usize],
 ) -> Result<BirthAntichain> {
-    let diameter = simplex_diameter(input, simplex);
-    let candidates = scales
-        .iter()
-        .copied()
-        .enumerate()
-        .filter(|(_, scale)| *scale >= diameter)
-        .map(|(scale, _)| {
-            let minimum = simplex
-                .iter()
-                .map(|&vertex| degrees[scale][vertex])
-                .min()
-                .unwrap_or(0);
-            let density = minimum_degrees
-                .iter()
-                .position(|&required| required <= minimum)
-                .expect("minimum degree zero admits every simplex");
-            Bigrade::new(scale, density)
-        });
-    BirthAntichain::from_candidates(candidates)
-}
-
-fn simplex_diameter(input: &SparseDistanceMatrix, simplex: &[usize]) -> f64 {
-    let mut diameter = 0.0f64;
-    for left in 0..simplex.len() {
-        for right in left + 1..simplex.len() {
-            diameter = diameter.max(input.get(simplex[left], simplex[right]));
+    let mut scale = scales.partition_point(|&value| value < simplex.grade().value());
+    let rows = simplex.vertices().iter().map(|&vertex| &events[vertex]);
+    let mut grades = Vec::new();
+    while scale < scales.len() {
+        let degree = rows
+            .clone()
+            .map(|row| row.partition_point(|&event| event <= scale))
+            .min()
+            .expect("a simplex has at least one vertex");
+        let density = minimum_degrees.partition_point(|&required| required > degree);
+        grades.push(Bigrade::new(scale, density));
+        if density == 0 {
+            break;
         }
+        // A new minimal birth needs every vertex to meet the next stricter cutoff.
+        let next = minimum_degrees[density - 1] - 1;
+        scale = rows
+            .clone()
+            .map(|row| row.get(next).copied().unwrap_or(scales.len()))
+            .max()
+            .expect("a simplex has at least one vertex");
     }
-    diameter
+    BirthAntichain::new(grades)
 }

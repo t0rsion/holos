@@ -1,10 +1,14 @@
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::collapse::{CollapsedRips, verify::verify_sparse};
-use crate::{Diagram, Error, GraphFactorization, Result, RipsParams, SparseDistanceMatrix};
+use crate::distances::Distances;
+use crate::reduce::{H1Capture, RawH1Class};
+use crate::{Diagram, Error, Result, RipsParams, SparseDistanceMatrix};
 
-use super::canonical::{canonical_edge, canonical_spaces, normalize_map, recanonicalize_space};
-use super::model::{ExplainedDiagram, PersistentClass, PersistentClassSpace};
+use super::canonical::{
+    bar_bits_equal, canonical_edge, canonical_spaces, normalize_map, recanonicalize_space,
+};
+use super::model::{CriticalSimplex, ExplainedDiagram, PersistentClass};
 use super::validation::{oriented_coefficient, validate_h1_cocycle};
 
 /// Compute a diagram and stable H1 classes from a sparse matrix.
@@ -18,13 +22,51 @@ pub fn rips_persistence_with_classes_sparse(
 ) -> Result<ExplainedDiagram> {
     check_class_params(params)?;
     if params.collapse_edges {
-        return collapsed_classes(matrix, params);
+        return crate::scalar::collapse_and_explain(matrix, params, |_| Ok(()));
     }
-    let fixed = fixed_class_params(params);
-    let (diagram, raw) = crate::solver::compute_with_h1_classes(matrix, &fixed)?;
-    let spaces = canonical_spaces(matrix, params.modulus, raw)?;
-    check_class_count(&diagram, &spaces)?;
-    Ok(ExplainedDiagram { diagram, spaces })
+    let (diagram, raw) = capture_classes(matrix, params)?;
+    explained_diagram(matrix, params.modulus, diagram, raw)
+}
+
+pub(crate) fn classes_before_lift(
+    collapsed: &CollapsedRips,
+    params: &RipsParams,
+    source_max: f64,
+) -> Result<ExplainedDiagram> {
+    check_class_params(params)?;
+    let matrix = &collapsed.matrix;
+    let (diagram, mut raw) = capture_classes(matrix, params)?;
+    // Sparse inputs retain edges above the threshold. Dense class runs
+    // clip first, so their last edge may be in the removal trace.
+    let scale = if source_max.is_finite() {
+        source_max.min(collapsed.certificate.terminal_level())
+    } else {
+        collapsed
+            .certificate
+            .steps()
+            .iter()
+            .map(|step| step.value())
+            .fold(matrix.max_distance(), f64::max)
+    };
+    for class in &mut raw {
+        if class.bar.is_essential() {
+            class.scale = scale;
+        }
+    }
+    explained_diagram(matrix, params.modulus, diagram, raw)
+}
+
+fn capture_classes(
+    matrix: &SparseDistanceMatrix,
+    params: &RipsParams,
+) -> Result<(Diagram, Vec<RawH1Class>)> {
+    let mut raw = Vec::new();
+    let capture = H1Capture {
+        classes: Some(&mut raw),
+        keep_pairs: false,
+    };
+    let (diagram, _) = crate::solver::capture_h1(matrix, params, capture)?;
+    Ok((diagram, raw))
 }
 
 fn check_class_params(params: &RipsParams) -> Result<()> {
@@ -36,63 +78,36 @@ fn check_class_params(params: &RipsParams) -> Result<()> {
     Ok(())
 }
 
-fn collapsed_classes(
+pub(crate) fn explained_diagram(
     matrix: &SparseDistanceMatrix,
-    params: &RipsParams,
+    modulus: u32,
+    diagram: Diagram,
+    raw: Vec<RawH1Class>,
 ) -> Result<ExplainedDiagram> {
-    let collapsed = match params.collapse_schedule {
-        crate::CollapseSchedule::Serial => {
-            crate::collapse::collapse_sparse(matrix, params.threshold)?
-        }
-        crate::CollapseSchedule::Ordered => crate::collapse::collapse_sparse_ordered_parallel(
-            matrix,
-            params.threshold,
-            params.threads,
-        )?,
-        crate::CollapseSchedule::Rounds => crate::collapse::collapse_sparse_rounds_parallel(
-            matrix,
-            params.threshold,
-            params.threads,
-        )?,
-        crate::CollapseSchedule::Adaptive => crate::collapse::collapse_sparse_adaptive(
-            matrix,
-            params.threshold,
-            params.adaptive_collapse,
-        )?,
-    };
-    let mut inner = params.clone();
-    inner.collapse_edges = false;
-    inner.threshold = Some(collapsed.certificate.terminal_level());
-    let explained = rips_persistence_with_classes_sparse(&collapsed.matrix, &inner)?;
-    lift_h1_classes(&collapsed, explained)
-}
-
-fn fixed_class_params(params: &RipsParams) -> RipsParams {
-    let mut fixed = params.clone();
-    fixed.factorization = GraphFactorization::Off;
-    fixed.use_emergent_pairs = false;
-    fixed.use_apparent_pairs = false;
-    fixed.use_adjacency_rows = false;
-    fixed.use_clearing = true;
-    fixed
-}
-
-fn check_class_count(diagram: &Diagram, spaces: &[PersistentClassSpace]) -> Result<()> {
+    let spaces = canonical_spaces(matrix, modulus, raw)?;
     let h1 = diagram.in_dim(1).count();
-    let class_count: usize = spaces.iter().map(|space| space.basis.len()).sum();
+    let explained = ExplainedDiagram { diagram, spaces };
+    let class_count = explained.class_count();
     if h1 != class_count {
         return Err(Error::InvalidInput(format!(
             "H1 reduction returned {h1} intervals but {class_count} basis classes"
         )));
     }
-    Ok(())
+    Ok(explained)
 }
 
 /// Lift stable H1 cocycles through a checked collapse trace.
 ///
-/// The input classes must describe `collapsed.matrix`. The returned classes
-/// use the reconstructed input vertex labels and edges. The collapse
-/// certificate and every lifted cocycle are checked on the original graph.
+/// Each distinct H1 interval must have one space in diagram order.
+/// The basis classes must match their space and carry provenance for
+/// `collapsed.matrix` at their cocycle scale. The returned classes use
+/// the reconstructed input vertex labels and edges. The collapse certificate
+/// and every lifted cocycle are checked on the original graph.
+///
+/// The lift keeps the supplied critical pairs. Each simplex must occur
+/// only once and have the corresponding interval endpoint as its value
+/// in `collapsed.matrix`. The lift does not replay the reduction to verify
+/// the pairing.
 pub fn lift_h1_classes(
     collapsed: &CollapsedRips,
     mut explained: ExplainedDiagram,
@@ -104,6 +119,7 @@ pub fn lift_h1_classes(
         collapsed,
     )
     .map_err(|error| Error::InvalidInput(format!("collapse lift: {error}")))?;
+    validate_lift_input(&collapsed.matrix, &explained)?;
     for space in &mut explained.spaces {
         for class in &mut space.basis {
             lift_one(collapsed, class)?;
@@ -111,14 +127,94 @@ pub fn lift_h1_classes(
         }
         recanonicalize_space(&original, space)?;
     }
-    explained.spaces.sort_by(|a, b| {
-        a.interval
-            .birth
-            .total_cmp(&b.interval.birth)
-            .then(a.interval.death.total_cmp(&b.interval.death))
-            .then(a.id.cmp(&b.id))
-    });
     Ok(explained)
+}
+
+fn validate_lift_input(matrix: &SparseDistanceMatrix, explained: &ExplainedDiagram) -> Result<()> {
+    let mut modulus = None;
+    for space in &explained.spaces {
+        let Some(first) = space.basis.first() else {
+            return Err(Error::InvalidInput("class space has no basis".into()));
+        };
+        space.validate_classes(matrix, *modulus.get_or_insert(first.cocycle.modulus))?;
+    }
+    if explained.classes().any(|class| class.provenance.is_none()) {
+        return Err(Error::InvalidInput(
+            "persistent class has no interval-bound provenance".into(),
+        ));
+    }
+    if !explained.spaces.is_sorted_by(|a, b| {
+        (a.interval.birth, a.interval.death) < (b.interval.birth, b.interval.death)
+    }) {
+        return Err(Error::InvalidInput(
+            "collapse lift: class space intervals must increase strictly".into(),
+        ));
+    }
+    let mut bars = explained.diagram.in_dim(1);
+    let matches = explained.classes().all(|class| {
+        bars.next()
+            .is_some_and(|&bar| bar_bits_equal(bar, class.interval))
+    }) && bars.next().is_none();
+    if !matches {
+        return Err(Error::InvalidInput(
+            "collapse lift: classes do not match the H1 bars".into(),
+        ));
+    }
+    check_critical_pairs(matrix, explained)
+}
+
+fn check_critical_pairs(matrix: &SparseDistanceMatrix, explained: &ExplainedDiagram) -> Result<()> {
+    let mut seen = FxHashSet::default();
+    for space in &explained.spaces {
+        let interval = space.interval;
+        for pair in &space.critical_pairs {
+            check_critical_simplex(matrix, &pair.birth, 2, interval.birth, &mut seen)?;
+            if pair.death.is_some() != interval.death.is_finite() {
+                return Err(Error::InvalidInput(
+                    "collapse lift: a death triangle is required exactly for finite H1 bars".into(),
+                ));
+            }
+            if let Some(death) = &pair.death {
+                check_critical_simplex(matrix, death, 3, interval.death, &mut seen)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_critical_simplex<'a>(
+    matrix: &SparseDistanceMatrix,
+    simplex: &'a CriticalSimplex,
+    size: usize,
+    value: f64,
+    seen: &mut FxHashSet<&'a [usize]>,
+) -> Result<()> {
+    let vertices = simplex.vertices.as_slice();
+    if vertices.len() != size
+        || !vertices.is_sorted_by(|a, b| a < b)
+        || vertices.iter().any(|&v| v >= matrix.len())
+    {
+        return Err(Error::InvalidInput(
+            "collapse lift: invalid critical simplex vertices".into(),
+        ));
+    }
+    if !seen.insert(vertices) {
+        return Err(Error::InvalidInput(
+            "collapse lift: repeated critical simplex".into(),
+        ));
+    }
+    let mut diameter = 0.0f64;
+    for (i, &v) in vertices.iter().enumerate() {
+        for &u in &vertices[..i] {
+            diameter = diameter.max(matrix.get(u, v));
+        }
+    }
+    if simplex.value.to_bits() != value.to_bits() || diameter != value {
+        return Err(Error::InvalidInput(
+            "collapse lift: critical simplex value differs from the interval or graph".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn reconstruct_input(collapsed: &CollapsedRips) -> Result<SparseDistanceMatrix> {
@@ -190,3 +286,7 @@ fn lift_one(collapsed: &CollapsedRips, class: &mut PersistentClass) -> Result<()
     class.cocycle.terms = normalize_map(coefficients, modulus)?;
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "lift_tests.rs"]
+mod lift_tests;

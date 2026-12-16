@@ -64,15 +64,12 @@ pub(crate) fn check_certificate(
         let (u, v) = step.edge();
         assert!(u < v, "{name}: step {i} endpoints not ordered");
         assert!(v < n, "{name}: step {i} endpoint out of range");
+        assert!(step.pass() >= 1, "{name}: step {i} pass is not 1-based");
         assert!(
-            step.position().number() >= 1,
-            "{name}: step {i} pass is not 1-based"
-        );
-        assert!(
-            step.position().number() >= last_pass,
+            step.pass() >= last_pass,
             "{name}: step {i} pass number decreased"
         );
-        last_pass = step.position().number();
+        last_pass = step.pass();
 
         let w = step.witnesses();
         assert!(!w.is_empty(), "{name}: step {i} has no witness segment");
@@ -126,7 +123,7 @@ pub(crate) fn check_certificate(
     );
     if let Some(last) = cert.steps().last() {
         assert!(
-            result.stats.epochs >= last.position().number(),
+            result.stats.epochs >= last.pass(),
             "{name}: stats passes must cover the last removal"
         );
     }

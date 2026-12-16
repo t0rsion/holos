@@ -9,15 +9,16 @@ mod algebra;
 mod api;
 mod complex;
 mod digest;
-mod forest;
 mod methods;
 mod model;
 
 #[cfg(test)]
-mod forest_tests;
+mod basis_tests;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use algebra::basis_positions;
+pub(crate) use api::restriction_columns;
 pub use api::{
     cohomology_continuation, cohomology_relation, cohomology_restriction, cohomology_space,
 };

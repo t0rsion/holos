@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
 
 CARGO="${CARGO:-cargo +1.92}"
 # shellcheck source=benchmarks/_common.sh
@@ -11,8 +12,8 @@ rustc_command[0]="${rustc_command[0]%cargo}rustc"
 output="${OUTPUT:-$ROOT/benchmarks/results_research.md}"
 repetitions="${REPS:-5}"
 affinity="0-3,12-15"
-build_affinity="${BUILD_CPUS:-16-31}"
-binary="$ROOT/target/release/research-bench"
+build_affinity="${BUILD_CPUS:-0-3}"
+binary="${CARGO_TARGET_DIR:-$ROOT/target}/release/research-bench"
 
 cd "$ROOT"
 if [[ -n "$(git status --porcelain)" ]]; then
@@ -35,7 +36,7 @@ rustc_version="$("${rustc_command[@]}" -V)"
     echo
     echo "- recorded: $recorded_at"
     echo "- commit: \`$commit\`"
-    echo "- binary: \`target/release/research-bench\`"
+    echo "- binary: \`research-bench\`"
     echo "- binary sha256: \`$binary_sha\`"
     echo "- build: \`$CARGO build --release --locked -p research-bench\`"
     echo "- cargo: $cargo_version"

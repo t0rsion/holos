@@ -1,13 +1,19 @@
 //! Comparable maps and generalized rectangle-rank queries.
 
-use std::collections::{BTreeMap, BTreeSet};
+mod covers;
+mod reduction;
 
 use crate::{Error, Result};
 
-use super::linear::{LinearMap, SparseVector, checked_term_sum, negate, nullspace, rank};
+use super::linear::{LinearMap, checked_term_sum};
 use super::{
-    Bigrade, BipersistenceMap, BipersistenceModule, BipersistenceRectangle, BipersistenceRegion,
+    Bigrade, BipersistenceLimits, BipersistenceMap, BipersistenceModule, BipersistenceRectangle,
+    BipersistenceRegion,
 };
+use crate::linear::row_rank;
+
+use covers::{RegionMaps, charge_identity_columns};
+use reduction::RegionSystem;
 
 impl BipersistenceModule {
     /// Compute the exact map between comparable grades.
@@ -16,27 +22,45 @@ impl BipersistenceModule {
     /// result independent of the chosen monotone path.
     pub fn map(&self, lower: Bigrade, upper: Bigrade) -> Result<BipersistenceMap> {
         self.validate_comparable(lower, upper)?;
+        if let Some(map) = self.state_map(lower, upper) {
+            return Ok(BipersistenceMap {
+                lower_grade: lower,
+                upper_grade: upper,
+                ..map.clone()
+            });
+        }
+        let linear = self.linear_map(lower, upper)?;
+        Ok(self.public_map(lower, upper, linear.columns))
+    }
+
+    pub(super) fn linear_map(&self, lower: Bigrade, upper: Bigrade) -> Result<LinearMap> {
+        self.validate_comparable(lower, upper)?;
         let upper_node = self.node(upper)?;
         let mut composed = LinearMap::identity(upper_node.rank);
         let mut current = upper;
-        while current.scale() > lower.scale() {
-            let next = Bigrade::new(current.scale() - 1, current.density());
-            let cover = self.cover_linear(next, current)?;
-            composed = LinearMap::compose(&cover, &composed, self.modulus)?;
+        while current != lower {
+            let next = if current.scale() > lower.scale() {
+                Bigrade::new(current.scale() - 1, current.density())
+            } else {
+                Bigrade::new(current.scale(), current.density() - 1)
+            };
+            self.apply_cover(next, current, &mut composed)?;
             current = next;
         }
-        while current.density() > lower.density() {
-            let next = Bigrade::new(current.scale(), current.density() - 1);
-            let cover = self.cover_linear(next, current)?;
-            composed = LinearMap::compose(&cover, &composed, self.modulus)?;
-            current = next;
-        }
-        Ok(self.public_map(lower, upper, &composed))
+        Ok(composed)
     }
 
     /// Rank of the exact map between comparable grades.
     pub fn map_rank(&self, lower: Bigrade, upper: Bigrade) -> Result<usize> {
-        Ok(self.map(lower, upper)?.rank)
+        self.validate_comparable(lower, upper)?;
+        if self.space_position(lower) == self.space_position(upper) {
+            return Ok(self.node(lower)?.rank);
+        }
+        if let Some(map) = self.state_map(lower, upper) {
+            return Ok(map.rank);
+        }
+        let map = self.linear_map(lower, upper)?;
+        Ok(row_rank(map.columns, u64::from(self.modulus)))
     }
 
     /// Compute the generalized rank of one closed rectangle.
@@ -45,8 +69,22 @@ impl BipersistenceModule {
     /// its colimit. The same value is obtained from the dual homology module.
     pub fn rectangle_rank(&self, rectangle: BipersistenceRectangle) -> Result<usize> {
         self.validate_comparable(rectangle.lower, rectangle.upper)?;
-        let region = BipersistenceRegion::new(rectangle_grades(rectangle))?;
-        self.region_rank(&region)
+        if self.space_position(rectangle.lower) == self.space_position(rectangle.upper) {
+            // Every graph in the rectangle lies between the two corner graphs.
+            let scales = rectangle.upper.scale() - rectangle.lower.scale() + 1;
+            let densities = rectangle.upper.density() - rectangle.lower.density() + 1;
+            // The grid bounds the area. Its square fits in u128.
+            let area = scales * densities;
+            let rank = self.node(rectangle.lower)?.rank;
+            let ambient = area.checked_mul(rank).ok_or_else(region_rank_overflow)?;
+            self.check_region_rank_limit(ambient)?;
+            let pairs = triangular(scales) * triangular(densities) - area as u128;
+            check_constant_terms(rank, pairs, self.limits)?;
+            return Ok(rank);
+        }
+        self.region_rank(&BipersistenceRegion {
+            grades: rectangle_grades(rectangle),
+        })
     }
 
     /// Compute the generalized rank of one connected finite region.
@@ -56,116 +94,194 @@ impl BipersistenceModule {
     /// its exact module map. A region with a minimum and maximum has the rank
     /// of the map between those grades.
     pub fn region_rank(&self, region: &BipersistenceRegion) -> Result<usize> {
-        self.validate_region(region)?;
         let grades = region.grades();
-        let (offsets, ambient_rank) = self.region_offsets(grades)?;
-        if ambient_rank > self.limits.max_linear_variables {
+        let (ranks, ambient) = self.region_ranks(grades)?;
+        if ambient == 0 {
+            return Ok(0);
+        }
+        let state = self.space_position(grades[0]);
+        if grades[1..]
+            .iter()
+            .all(|&grade| self.space_position(grade) == state)
+        {
+            return self.constant_region_rank(grades, ranks[0]);
+        }
+        self.mixed_region_rank(grades, &ranks, ambient)
+    }
+
+    fn mixed_region_rank(
+        &self,
+        grades: &[Bigrade],
+        ranks: &[usize],
+        ambient: usize,
+    ) -> Result<usize> {
+        let (anchor, &anchor_rank) = ranks
+            .iter()
+            .enumerate()
+            .min_by_key(|&(_, rank)| rank)
+            .expect("the region is nonempty");
+        let lower = grades[0];
+        let upper = grades[grades.len() - 1];
+        let extrema = grades
+            .iter()
+            .all(|&g| lower.precedes(g) && g.precedes(upper));
+        let maps = RegionMaps {
+            module: self,
+            grades,
+            ranks,
+        };
+        if !terms_fit_bound(grades, ranks, ambient, self.limits.max_linear_terms)
+            && maps.charge_exact()?
+        {
+            return Ok(0);
+        }
+        if anchor_rank == 0 {
+            return Ok(0);
+        }
+        if extrema {
+            return self.map_rank(lower, upper);
+        }
+        RegionSystem::new(ranks, anchor, ambient, self.modulus).rank_from_sweep(&maps)
+    }
+
+    fn constant_region_rank(&self, grades: &[Bigrade], rank: usize) -> Result<usize> {
+        let all_pairs = triangular(grades.len() - 1);
+        if all_pairs.saturating_mul(4 * rank as u128) > self.limits.max_linear_terms as u128 {
+            check_constant_terms(rank, comparable_pair_count(grades), self.limits)?;
+        }
+        Ok(rank)
+    }
+
+    fn region_ranks(&self, grades: &[Bigrade]) -> Result<(Vec<usize>, usize)> {
+        let mut ranks = Vec::with_capacity(grades.len());
+        let mut ambient = 0usize;
+        for &grade in grades {
+            let rank = self.node(grade)?.rank;
+            ambient = ambient.checked_add(rank).ok_or_else(region_rank_overflow)?;
+            ranks.push(rank);
+        }
+        if !connected(grades) {
+            return Err(Error::InvalidInput(
+                "a bipersistence region must have a connected comparability graph".into(),
+            ));
+        }
+        self.check_region_rank_limit(ambient)?;
+        Ok((ranks, ambient))
+    }
+
+    fn check_region_rank_limit(&self, ambient: usize) -> Result<()> {
+        if ambient > self.limits.max_linear_variables {
             return Err(Error::InvalidInput(format!(
                 "region direct-sum rank exceeds the limit {}",
                 self.limits.max_linear_variables
             )));
         }
-        if ambient_rank == 0 {
-            return Ok(0);
-        }
-        let (relations, equations) = self.region_relations(grades, &offsets)?;
-        let limit = nullspace(equations, ambient_rank, self.modulus);
-        let first = grades[0];
-        let first_offset = offsets[&first];
-        let first_rank = self.node(first)?.rank;
-        let images = limit_images(limit, first_offset, first_rank, self.modulus);
-        let relation_rank = rank(relations.clone(), ambient_rank, self.modulus);
-        let union_rank = rank(
-            relations.into_iter().chain(images).collect(),
-            ambient_rank,
-            self.modulus,
-        );
-        Ok(union_rank - relation_rank)
-    }
-
-    fn region_offsets(&self, grades: &[Bigrade]) -> Result<(BTreeMap<Bigrade, usize>, usize)> {
-        let mut offsets = BTreeMap::new();
-        let mut ambient_rank = 0usize;
-        for grade in grades {
-            offsets.insert(*grade, ambient_rank);
-            ambient_rank = ambient_rank
-                .checked_add(self.node(*grade)?.rank)
-                .ok_or_else(|| Error::InvalidInput("region direct-sum rank overflows".into()))?;
-        }
-        Ok((offsets, ambient_rank))
-    }
-
-    fn region_relations(
-        &self,
-        grades: &[Bigrade],
-        offsets: &BTreeMap<Bigrade, usize>,
-    ) -> Result<(Vec<SparseVector>, Vec<SparseVector>)> {
-        let mut relations = Vec::new();
-        let mut equations = Vec::new();
-        let mut coefficient_count = 0usize;
-        for (lower, upper) in comparable_pairs(grades) {
-            let map = self.map(lower, upper)?;
-            let linear = self.linear_from_public(&map)?;
-            let source_offset = offsets[&upper];
-            let target_offset = offsets[&lower];
-            append_map_relations(
-                &mut relations,
-                &linear,
-                source_offset,
-                target_offset,
-                self.modulus,
-                &mut coefficient_count,
-                self.limits,
-            )?;
-            append_map_equations(
-                &mut equations,
-                &linear,
-                source_offset,
-                target_offset,
-                self.modulus,
-                &mut coefficient_count,
-                self.limits,
-            )?;
-        }
-        Ok((relations, equations))
-    }
-
-    fn validate_region(&self, region: &BipersistenceRegion) -> Result<()> {
-        for &grade in region.grades() {
-            self.node(grade)?;
-        }
-        let mut reached = BTreeSet::from([region.grades()[0]]);
-        loop {
-            let before = reached.len();
-            for &grade in region.grades() {
-                if region.grades().iter().copied().any(|other| {
-                    reached.contains(&other) && (grade.precedes(other) || other.precedes(grade))
-                }) {
-                    reached.insert(grade);
-                }
-            }
-            if reached.len() == region.grades().len() {
-                return Ok(());
-            }
-            if reached.len() == before {
-                return Err(Error::InvalidInput(
-                    "a bipersistence region must have a connected comparability graph".into(),
-                ));
-            }
-        }
+        Ok(())
     }
 }
 
-fn comparable_pairs(grades: &[Bigrade]) -> Vec<(Bigrade, Bigrade)> {
-    let mut pairs = Vec::new();
-    for (position, &lower) in grades.iter().enumerate() {
-        for &upper in &grades[position + 1..] {
-            if lower.precedes(upper) {
-                pairs.push((lower, upper));
-            }
+fn region_rank_overflow() -> Error {
+    Error::InvalidInput("region direct-sum rank overflows".into())
+}
+
+fn triangular(length: usize) -> u128 {
+    let length = length as u128;
+    length * (length + 1) / 2
+}
+
+fn check_constant_terms(rank: usize, pairs: u128, limits: BipersistenceLimits) -> Result<()> {
+    if rank == 0 {
+        return Ok(());
+    }
+    let terms_per_pair = 4 * rank as u128;
+    let cap = limits.max_linear_terms;
+    let complete_pairs = cap as u128 / terms_per_pair;
+    if pairs <= complete_pairs {
+        return Ok(());
+    }
+    // Keep the first failing addition in the original coefficient order.
+    let charged = (complete_pairs * terms_per_pair) as usize;
+    let charged = checked_term_sum(charged, rank, limits)?;
+    let charged = checked_term_sum(charged, rank, limits)?;
+    charge_identity_columns(charged, rank, limits).map(|_| ())
+}
+
+fn comparable_pair_count(grades: &[Bigrade]) -> u128 {
+    sum_predecessor_weights(grades, |_| 0, |_, count, _| count)
+}
+
+fn terms_fit_bound(grades: &[Bigrade], ranks: &[usize], ambient: usize, cap: usize) -> bool {
+    let ambient = ambient as u128;
+    let all_pairs = ambient.saturating_mul(grades.len() as u128 - 1 + ambient);
+    all_pairs <= cap as u128
+        || sum_predecessor_weights(
+            grades,
+            |i| ranks[i],
+            |rank, count, rank_sum| {
+                // A pair of ranks a and b costs at most a + b + 2ab terms.
+                count
+                    .saturating_mul(rank)
+                    .saturating_add(rank_sum.saturating_mul(1 + 2 * rank))
+            },
+        ) <= cap as u128
+}
+
+fn sum_predecessor_weights(
+    grades: &[Bigrade],
+    rank_at: impl Fn(usize) -> usize,
+    weight: impl Fn(u128, u128, u128) -> u128,
+) -> u128 {
+    let mut densities = grades
+        .iter()
+        .map(|grade| grade.density())
+        .collect::<Vec<_>>();
+    densities.sort_unstable();
+    densities.dedup();
+    let mut prefixes = vec![(0usize, 0usize); densities.len()];
+    let mut total = 0u128;
+    for (i, grade) in grades.iter().enumerate() {
+        let rank = rank_at(i);
+        let density = densities
+            .binary_search(&grade.density())
+            .expect("each region density was collected");
+        // The Fenwick tree stores earlier grade counts and rank sums.
+        let (mut count, mut rank_sum) = (0, 0);
+        let mut prefix = density + 1;
+        while prefix > 0 {
+            count += prefixes[prefix - 1].0;
+            rank_sum += prefixes[prefix - 1].1;
+            prefix &= prefix - 1;
+        }
+        total = total.saturating_add(weight(rank as u128, count as u128, rank_sum as u128));
+        let mut position = density;
+        while position < prefixes.len() {
+            prefixes[position].0 += 1;
+            prefixes[position].1 += rank;
+            position |= position + 1;
         }
     }
-    pairs
+    total
+}
+
+// A comparable pair connects every grade between its endpoints to at least
+// one endpoint. Components are therefore contiguous in lexicographic order.
+// A cut separates components exactly when no density on the left is at most
+// a density on the right.
+fn connected(grades: &[Bigrade]) -> bool {
+    let mut prefix_min = Vec::with_capacity(grades.len());
+    let mut minimum = usize::MAX;
+    for grade in grades {
+        prefix_min.push(minimum);
+        minimum = minimum.min(grade.density());
+    }
+    let mut maximum = 0;
+    for i in (1..grades.len()).rev() {
+        maximum = maximum.max(grades[i].density());
+        if prefix_min[i] > maximum {
+            return false;
+        }
+    }
+    true
 }
 
 fn rectangle_grades(rectangle: BipersistenceRectangle) -> Vec<Bigrade> {
@@ -178,73 +294,38 @@ fn rectangle_grades(rectangle: BipersistenceRectangle) -> Vec<Bigrade> {
     grades
 }
 
-fn append_map_relations(
-    relations: &mut Vec<SparseVector>,
-    linear: &LinearMap,
-    source_offset: usize,
-    target_offset: usize,
-    modulus: u32,
-    coefficient_count: &mut usize,
-    limits: super::BipersistenceLimits,
-) -> Result<()> {
-    for (source, column) in linear.columns.iter().enumerate() {
-        let mut relation = SparseVector::default();
-        relation.insert(source_offset + source, 1, modulus);
-        for (&target, &coefficient) in &column.0 {
-            relation.insert(
-                target_offset + target,
-                negate(coefficient, modulus),
-                modulus,
-            );
-        }
-        *coefficient_count = checked_term_sum(*coefficient_count, relation.len(), limits)?;
-        relations.push(relation);
-    }
-    Ok(())
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn append_map_equations(
-    equations: &mut Vec<SparseVector>,
-    linear: &LinearMap,
-    source_offset: usize,
-    target_offset: usize,
-    modulus: u32,
-    coefficient_count: &mut usize,
-    limits: super::BipersistenceLimits,
-) -> Result<()> {
-    for target in 0..linear.target_rank {
-        let mut equation = SparseVector::default();
-        equation.insert(target_offset + target, 1, modulus);
-        for (source, column) in linear.columns.iter().enumerate() {
-            if let Some(&coefficient) = column.0.get(&target) {
-                equation.insert(
-                    source_offset + source,
-                    negate(coefficient, modulus),
-                    modulus,
-                );
-            }
-        }
-        *coefficient_count = checked_term_sum(*coefficient_count, equation.len(), limits)?;
-        equations.push(equation);
+    #[test]
+    fn term_bound_counts_only_strict_comparable_pairs() {
+        let grades = [(0, 2), (2, 0), (2, 1), (2, 2), (4, 1)]
+            .map(|(scale, density)| Bigrade::new(scale, density));
+        // Six comparable pairs of rank two each cost at most twelve terms.
+        assert!(terms_fit_bound(&grades, &[2; 5], 10, 72));
+        assert!(!terms_fit_bound(&grades, &[2; 5], 10, 71));
     }
-    Ok(())
-}
 
-fn limit_images(
-    limit: Vec<SparseVector>,
-    first_offset: usize,
-    first_rank: usize,
-    modulus: u32,
-) -> Vec<SparseVector> {
-    limit
-        .into_iter()
-        .map(|vector| {
-            let mut image = SparseVector::default();
-            for (&position, &coefficient) in vector.0.range(first_offset..first_offset + first_rank)
-            {
-                image.insert(position, coefficient, modulus);
-            }
-            image
-        })
-        .collect::<Vec<_>>()
+    #[test]
+    fn constant_term_charging_preserves_the_first_error() {
+        let pairs = usize::MAX as u128 / 4 + 1;
+        let mut limits = BipersistenceLimits {
+            max_linear_terms: usize::MAX - 2,
+            ..BipersistenceLimits::default()
+        };
+        assert!(
+            check_constant_terms(1, pairs, limits)
+                .unwrap_err()
+                .to_string()
+                .contains("coefficient count exceeds the limit")
+        );
+        limits.max_linear_terms += 1;
+        assert!(
+            check_constant_terms(1, pairs, limits)
+                .unwrap_err()
+                .to_string()
+                .contains("coefficient count overflows")
+        );
+    }
 }

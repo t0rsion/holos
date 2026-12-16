@@ -59,8 +59,8 @@ pub(super) struct Outcome {
     pub(super) phases: Vec<(&'static str, f64)>,
     pub(super) diagram: Diagram,
     pub(super) points: usize,
-    /// Edges at or below the threshold. The sparse configuration counts
-    /// them while it builds its graph; the dense one never forms them.
+    /// Distinct edges in the graph built for sparse reduction. Dense input
+    /// is thresholded during conversion. Sparse input keeps all listed edges.
     pub(super) graph_edges: Option<usize>,
 }
 

@@ -18,6 +18,8 @@ import holos_tda
 from ripser import ripser
 from scipy.spatial.distance import pdist, squareform
 
+from v09_bipersistence.evidence import require_rejection
+
 MODULUS = 47
 REPETITIONS = 7
 RING_SEED = 808
@@ -214,9 +216,9 @@ def corruption_case(checker, directory, artifact):
     path = directory / "corrupt.hcc"
     path.write_bytes(changed)
     checked = subprocess.run([checker, str(path)], capture_output=True, text=True)
-    if checked.returncode == 0:
-        raise RuntimeError("the checker accepted a changed artifact")
-    return checked.stderr.strip()
+    return require_rejection(
+        checked, "holos proof: circular artifact digest differs from its content"
+    )
 
 
 def write_record(path, ring_rows, torus_rows, torus_assignment, continuations, corruption):

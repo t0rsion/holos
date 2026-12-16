@@ -5,6 +5,7 @@ use sha2::{Digest, Sha256};
 use crate::SparseDistanceMatrix;
 
 use super::model::*;
+use crate::linear::SparseVector;
 
 pub(crate) fn active_graph_digest(graph: &SparseDistanceMatrix, scale: f64) -> [u8; 32] {
     let mut hash = Sha256::new();
@@ -12,25 +13,6 @@ pub(crate) fn active_graph_digest(graph: &SparseDistanceMatrix, scale: f64) -> [
     hash.update((graph.len() as u64).to_be_bytes());
     hash.update(scale.to_bits().to_be_bytes());
     for (u, v, _) in graph.edges().filter(|edge| edge.2 <= scale) {
-        hash.update((u as u64).to_be_bytes());
-        hash.update((v as u64).to_be_bytes());
-    }
-    hash.finalize().into()
-}
-
-pub(crate) fn common_graph_digest(
-    old: &SparseDistanceMatrix,
-    new: &SparseDistanceMatrix,
-    scale: f64,
-) -> [u8; 32] {
-    let mut hash = Sha256::new();
-    hash.update(b"holos-common-active-flag-graph-v1");
-    hash.update((old.len() as u64).to_be_bytes());
-    hash.update(scale.to_bits().to_be_bytes());
-    for (u, v, _) in old
-        .edges()
-        .filter(|&(u, v, value)| value <= scale && new.get(u, v) <= scale)
-    {
         hash.update((u as u64).to_be_bytes());
         hash.update((v as u64).to_be_bytes());
     }

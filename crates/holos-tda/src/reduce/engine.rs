@@ -1,5 +1,3 @@
-use rustc_hash::FxHashMap;
-
 use crate::budget::{Region, workers};
 use crate::combinadic::BinomialTable;
 use crate::distances::Distances;
@@ -7,50 +5,27 @@ use crate::field::Coeffs;
 use crate::simplex::Simplex;
 use crate::{Diagram, Result, RipsParams};
 
-use super::{Engine, Pivots, RawH1Class};
+use super::model::Capture;
+use super::{Engine, H1Capture, H1Pairs, Pivots, RawH1Class};
 
 impl<'a, C: Coeffs + Sync, D: Distances + Sync> Engine<'a, C, D> {
     pub(crate) fn new(dist: &'a D, params: &'a RipsParams, ops: C) -> Result<Self> {
         let pool = if params.threads > 1 {
-            Some(
-                rayon::ThreadPoolBuilder::new()
-                    .num_threads(params.threads)
-                    .build()
-                    .map_err(|e| crate::Error::Io(format!("thread pool: {e}")))?,
-            )
+            Some(crate::budget::thread_pool(params.threads)?)
         } else {
             None
         };
-        Self::new_in(dist, params, ops, pool)
-    }
-
-    /// Build the engine on a caller-provided pool (or serially on `None`).
-    /// The collapse pipeline shares one pool between the collapse
-    /// and the reduction through this entry.
-    pub(crate) fn new_in(
-        dist: &'a D,
-        params: &'a RipsParams,
-        ops: C,
-        pool: Option<rayon::ThreadPool>,
-    ) -> Result<Self> {
         let n = dist.len();
         let threshold = params.threshold.unwrap_or_else(|| dist.default_threshold());
         // A complex on n points has no simplex above dimension n-1. The clamp
         // also bounds the binomial table for oversized max_dim requests.
         let max_dim = params.max_dim.min(n.saturating_sub(1));
-        let bt = BinomialTable::new(n, max_dim + 2)?;
-        // Packing the coefficient into the entry leaves fewer index bits.
-        if bt.get(n, max_dim + 2) > ops.max_index() {
-            return Err(crate::Error::IndexOverflow { n, dim: max_dim });
-        }
+        let bt = BinomialTable::new(n, max_dim + 2, ops.modulus())?;
         let effective_threshold = if threshold == f64::INFINITY {
             f64::MAX
         } else {
             threshold
         };
-        let adjacency = (max_dim > 0 && params.use_apparent_pairs && params.use_adjacency_rows)
-            .then(|| crate::adjacency::Adjacency::build(dist, effective_threshold))
-            .flatten();
         Ok(Self {
             dist,
             bt,
@@ -60,7 +35,9 @@ impl<'a, C: Coeffs + Sync, D: Distances + Sync> Engine<'a, C, D> {
             params,
             ops,
             pool,
-            adjacency,
+            triangle_rows: Vec::new(),
+            min_sweep_entries: None,
+            edge_order: None,
         })
     }
 
@@ -81,62 +58,100 @@ impl<'a, C: Coeffs + Sync, D: Distances + Sync> Engine<'a, C, D> {
         }
     }
 
-    pub(crate) fn run(&self, diagram: &mut Diagram) {
-        let edges = self.edges();
-        let mut columns = self.dim0_pairs(&edges, diagram);
-
-        // `simplices` holds all dim-d simplices in the complex, the seed for
-        // canonical (d+1)-cofacet assembly.
-        let mut simplices = edges;
-        let mut prev_pivots: Pivots = FxHashMap::default();
+    pub(crate) fn run(mut self, diagram: &mut Diagram, mut capture: H1Capture<'_>) -> H1Pairs {
+        let ordinary = capture.classes.is_none() && !capture.keep_pairs;
+        let mut simplices = Vec::new();
+        let mut h1_pairs = H1Pairs::default();
+        let (mut columns, mut workers) = self.dim0_pairs(
+            diagram,
+            capture.keep_pairs.then_some(&mut h1_pairs.tree_edges),
+            !ordinary,
+        );
+        let mut last_pivots = Pivots::default();
+        let mut previous = &last_pivots;
 
         for dim in 1..=self.max_dim {
-            let budget = self.workers(Region::Reduce, columns.len());
-            let pivots = if budget > 1 {
-                let (pivots, bars) =
-                    self.reduce_dimension_parallel(&columns, dim, &prev_pivots, budget);
-                diagram.bars.extend(bars);
-                pivots
+            let pivots = self.reduce_for_run(
+                &columns,
+                dim,
+                previous,
+                diagram,
+                workers,
+                capture.classes.take(),
+            );
+            previous = if dim == 1 && capture.keep_pairs {
+                h1_pairs.columns = columns;
+                h1_pairs.pivots = pivots;
+                &h1_pairs.pivots
             } else {
-                self.reduce_dimension(&columns, dim, &prev_pivots, diagram)
+                drop(columns);
+                last_pivots = pivots;
+                &last_pivots
             };
-            if dim < self.max_dim {
-                (simplices, columns) =
-                    self.assemble(&simplices, dim + 1, &pivots, dim + 1 < self.max_dim);
+            if dim == 1 && ordinary {
+                self.limit_higher_dimensions();
+                if let Some(h2) = self.try_h2_lift(previous) {
+                    diagram.bars.extend(h2.bars);
+                    break;
+                }
             }
-            prev_pivots = pivots;
+            if dim == self.max_dim {
+                break;
+            }
+            columns = self.next_columns(&mut simplices, dim + 1, previous);
+            workers = self.workers(Region::Reduce, columns.len());
         }
+        h1_pairs
     }
 
-    /// Run the engine and retain the canonical serial reduction columns for
-    /// positive H1 intervals. Other dimensions keep their usual parallel
-    /// routing.
-    pub(crate) fn run_with_h1_classes(&self, diagram: &mut Diagram, classes: &mut Vec<RawH1Class>) {
-        let edges = self.edges();
-        let mut columns = self.dim0_pairs(&edges, diagram);
-        let mut simplices = edges;
-        let mut prev_pivots: Pivots = FxHashMap::default();
-
-        for dim in 1..=self.max_dim {
-            let pivots = if dim == 1 {
-                self.reduce_dimension_impl(&columns, dim, &prev_pivots, diagram, Some(classes))
+    pub(super) fn next_columns(
+        &mut self,
+        seeds: &mut Vec<Simplex>,
+        dim: usize,
+        pivots: &Pivots,
+    ) -> Vec<Simplex> {
+        if let Some(edges) = self.edge_order.as_deref().filter(|_| self.max_dim <= 3) {
+            let columns = if dim == 2 {
+                self.assemble_h2_from_edges(edges, pivots)
             } else {
-                let budget = self.workers(Region::Reduce, columns.len());
-                if budget > 1 {
-                    let (pivots, bars) =
-                        self.reduce_dimension_parallel(&columns, dim, &prev_pivots, budget);
-                    diagram.bars.extend(bars);
-                    pivots
-                } else {
-                    self.reduce_dimension(&columns, dim, &prev_pivots, diagram)
-                }
+                self.assemble_h3_from_edges(edges, pivots)
             };
-            if dim < self.max_dim {
-                (simplices, columns) =
-                    self.assemble(&simplices, dim + 1, &pivots, dim + 1 < self.max_dim);
+            if dim == self.max_dim {
+                self.edge_order = None;
             }
-            prev_pivots = pivots;
+            return columns;
         }
+        self.edge_order = None;
+        if dim == 2 {
+            *seeds = self.edges();
+        }
+        let (next, columns) = self.assemble(seeds, dim, pivots, dim < self.max_dim);
+        *seeds = next;
+        columns
+    }
+
+    fn reduce_for_run(
+        &self,
+        columns: &[Simplex],
+        dim: usize,
+        previous: &Pivots,
+        diagram: &mut Diagram,
+        workers: usize,
+        classes: Option<&mut Vec<RawH1Class>>,
+    ) -> Pivots {
+        if let Some(classes) = classes {
+            return self.reduce_dimension_impl(
+                columns,
+                dim,
+                previous,
+                diagram,
+                Capture::H1(classes),
+            );
+        }
+        if workers <= 1 {
+            return self.reduce_dimension(columns, dim, previous, diagram);
+        }
+        self.reduce_dimension_parallel(columns, dim, previous, workers, diagram)
     }
 
     #[inline]
@@ -145,15 +160,17 @@ impl<'a, C: Coeffs + Sync, D: Distances + Sync> Engine<'a, C, D> {
     }
 
     pub(super) fn edges(&self) -> Vec<Simplex> {
+        self.edge_data(|u, v, diameter| Simplex {
+            diameter,
+            index: self.bt.get(v, 2) + u as u64,
+        })
+    }
+
+    pub(super) fn edge_data<T>(&self, map: impl Fn(usize, usize, f64) -> T) -> Vec<T> {
         let mut edges = Vec::new();
-        let bt = &self.bt;
-        let threshold = self.effective_threshold;
-        self.dist.for_each_edge(|i, j, d| {
-            if d <= threshold {
-                edges.push(Simplex {
-                    diameter: d,
-                    index: bt.get(i, 2) + j as u64,
-                });
+        self.dist.for_each_edge(|v, u, d| {
+            if self.in_complex(d) {
+                edges.push(map(u, v, d));
             }
         });
         edges

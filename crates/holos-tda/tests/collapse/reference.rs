@@ -122,11 +122,7 @@ fn assert_reference_match(name: &str, result: &CollapsedRips, reference: &RefRun
             want.value.to_bits(),
             "{name}: step {i} value"
         );
-        assert_eq!(
-            got.position().number(),
-            want.pass,
-            "{name}: step {i} pass number"
-        );
+        assert_eq!(got.pass(), want.pass, "{name}: step {i} pass number");
         assert_eq!(
             got.witnesses().len(),
             want.witnesses.len(),

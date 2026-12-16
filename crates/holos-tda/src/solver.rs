@@ -2,28 +2,58 @@
 //! coefficient field, and run the reduction engine. The algorithm lives in
 //! [`crate::reduce`], and the field arithmetic lives in [`crate::field`].
 
+use crate::combinadic::BinomialTable;
 use crate::distances::Distances;
 use crate::field::{Fp, MODULUS_LIMIT, Z2, is_prime};
-use crate::reduce::{Engine, RawH1Class};
+use crate::reduce::{Engine, H1Capture, H1Pairs};
 use crate::{Diagram, Error, Result, RipsParams};
 
 pub(crate) fn compute<D: Distances + Sync>(dist: &D, params: &RipsParams) -> Result<Diagram> {
-    compute_in(dist, params, None)
+    use crate::scalar::small_h1;
+
+    if small_h1::eligible(dist.len(), params) {
+        validate_params(params)?;
+        check_indices(dist.len(), params)?;
+        let cutoff = params.threshold.unwrap_or_else(|| dist.default_threshold());
+        let (edges, _) = crate::reduce::EdgeKey::through(dist, cutoff);
+        if let Some(diagram) = small_h1::solve(dist.len(), &edges, false) {
+            return Ok(diagram);
+        }
+    }
+    let (diagram, _) = solve(dist, params, H1Capture::default())?;
+    Ok(diagram)
 }
 
-/// Compute on a caller-provided pool. `None` lets the engine build its own
-/// (or run serially). The collapse pipeline hands its run-wide pool
-/// through here.
-pub(crate) fn compute_in<D: Distances + Sync>(
+pub(crate) fn capture_h1(
+    dist: &crate::SparseDistanceMatrix,
+    params: &RipsParams,
+    capture: H1Capture<'_>,
+) -> Result<(Diagram, H1Pairs)> {
+    // An apparent pair has a signed leading edge and no tail. Class
+    // reduction can recover it on demand. Cycle reconstruction needs
+    // every paired triangle in the registry.
+    let fixed = RipsParams {
+        max_dim: params.max_dim,
+        threshold: params.threshold,
+        modulus: params.modulus,
+        threads: params.threads,
+        use_apparent_pairs: !capture.keep_pairs,
+        use_adjacency_rows: !capture.keep_pairs,
+        ..RipsParams::default()
+    };
+    solve(dist, &fixed, capture)
+}
+
+pub(crate) fn solve<D: Distances + Sync>(
     dist: &D,
     params: &RipsParams,
-    pool: Option<rayon::ThreadPool>,
-) -> Result<Diagram> {
+    capture: H1Capture<'_>,
+) -> Result<(Diagram, H1Pairs)> {
     let p = validate_params(params)?;
     if p == 2 {
-        compute_impl(dist, Z2, params, pool)
+        compute_impl(dist, Z2, params, capture)
     } else {
-        compute_impl(dist, Fp::new(p), params, pool)
+        compute_impl(dist, Fp::new(p), params, capture)
     }
 }
 
@@ -31,38 +61,29 @@ fn compute_impl<C, D>(
     dist: &D,
     ops: C,
     params: &RipsParams,
-    pool: Option<rayon::ThreadPool>,
-) -> Result<Diagram>
+    capture: H1Capture<'_>,
+) -> Result<(Diagram, H1Pairs)>
 where
     C: crate::field::Coeffs + Sync,
     D: Distances + Sync,
 {
     let mut diagram = Diagram::default();
     if dist.len() == 0 {
-        return Ok(diagram);
+        return Ok((diagram, H1Pairs::default()));
     }
-    let engine = match pool {
-        Some(_) => Engine::new_in(dist, params, ops, pool)?,
-        None => Engine::new(dist, params, ops)?,
-    };
-    engine.run(&mut diagram);
+    let engine = Engine::new(dist, params, ops)?;
+    let pairs = engine.run(&mut diagram, capture);
     diagram.canonicalize();
-    Ok(diagram)
+    Ok((diagram, pairs))
 }
 
-pub(crate) fn compute_with_h1_classes<D: Distances + Sync>(
-    dist: &D,
-    params: &RipsParams,
-) -> Result<(Diagram, Vec<RawH1Class>)> {
-    let p = validate_params(params)?;
-    if p == 2 {
-        compute_with_h1_impl(dist, Z2, params)
-    } else {
-        compute_with_h1_impl(dist, Fp::new(p), params)
-    }
+pub(crate) fn check_indices(n: usize, params: &RipsParams) -> Result<()> {
+    let dim = params.max_dim.min(n.saturating_sub(1));
+    BinomialTable::checked_len(n, dim + 2, params.modulus)?;
+    Ok(())
 }
 
-fn validate_params(params: &RipsParams) -> Result<u64> {
+pub(crate) fn validate_params(params: &RipsParams) -> Result<u64> {
     if let Some(t) = params.threshold {
         if t.is_nan() || t < 0.0 {
             return Err(Error::InvalidInput(format!(
@@ -70,33 +91,17 @@ fn validate_params(params: &RipsParams) -> Result<u64> {
             )));
         }
     }
-    let p = params.modulus as u64;
+    validate_modulus(params.modulus)
+}
+
+pub(crate) fn validate_modulus(modulus: u32) -> Result<u64> {
+    let p = u64::from(modulus);
     if !is_prime(p) || p >= MODULUS_LIMIT {
         return Err(Error::InvalidInput(format!(
             "modulus must be a prime below {MODULUS_LIMIT}, got {p}"
         )));
     }
     Ok(p)
-}
-
-fn compute_with_h1_impl<C, D>(
-    dist: &D,
-    ops: C,
-    params: &RipsParams,
-) -> Result<(Diagram, Vec<RawH1Class>)>
-where
-    C: crate::field::Coeffs + Sync,
-    D: Distances + Sync,
-{
-    let mut diagram = Diagram::default();
-    let mut classes = Vec::new();
-    if dist.len() == 0 {
-        return Ok((diagram, classes));
-    }
-    let engine = Engine::new(dist, params, ops)?;
-    engine.run_with_h1_classes(&mut diagram, &mut classes);
-    diagram.canonicalize();
-    Ok((diagram, classes))
 }
 
 #[cfg(test)]

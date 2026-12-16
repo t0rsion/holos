@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Run the frozen synthetic and Gardner circular-coordinate studies.
 set -euo pipefail
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
@@ -51,8 +52,10 @@ for line in open(sys.argv[1], encoding="utf-8"):
     if actual != expected:
         raise SystemExit(f"{name} is {actual}, expected {expected}")
 PY
-$CARGO build --release -p holos-tda-check --locked --manifest-path "$ROOT/Cargo.toml"
-CHECKER="$ROOT/target/release/holos-check"
+read -r -a cargo_command <<<"$CARGO"
+taskset -c "${BUILD_CPUS:-0-3}" "${cargo_command[@]}" build --release --locked \
+    -p holos-tda-check --manifest-path "$ROOT/Cargo.toml"
+CHECKER="${CARGO_TARGET_DIR:-$ROOT/target}/release/holos-check"
 
 if [[ "$MODE" == "--synthetic" || "$MODE" == "--all" ]]; then
     HOLOS_CHECK="$CHECKER" "$PYTHON" "$HERE/circular_validation.py"

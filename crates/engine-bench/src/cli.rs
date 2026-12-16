@@ -44,8 +44,8 @@ Options:
   --diagram-out FILE      write the verified diagram in ripser's format, so
                           an outside tool can be compared against it
   --emit-collapsed FILE   do not time anything. Read the input, collapse its
-                          dominated edges with the serial schedule, and write
-                          the reduced graph to FILE as 'i j d' triplets. One
+                          dominated edges, and write the reduced graph to
+                          FILE as 'i j d' triplets. One
                           metadata line goes to stdout. Preprocessing for
                           corpus entries whose input is a collapsed graph
   -h, --help              print this text
@@ -78,8 +78,8 @@ Phases:
   parse     read the input file and parse its numbers, under
             --parse-threads workers
   distance  build the DistanceMatrix from the parsed input. With --format
-            sparse this is the widening to a full matrix, and only the
-            dense configuration pays it
+            sparse, the dense and auto configurations widen the input
+            to a full matrix
   graph     build the sparse graph (sparse configuration only): a threshold
             pass over the matrix, or the triplets of a sparse input
   reduce    the whole reduction. The solver exposes no per-dimension

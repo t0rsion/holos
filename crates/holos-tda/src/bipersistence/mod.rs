@@ -32,9 +32,9 @@ pub struct BipersistenceLimits {
     pub max_total_rank: usize,
     /// Largest total nonzero coefficient count across cover maps.
     pub max_map_terms: usize,
-    /// Largest direct-sum dimension used by one exact query.
+    /// Largest direct-sum dimension used by one generalized rank query.
     pub max_linear_variables: usize,
-    /// Largest sparse coefficient count admitted by one exact query.
+    /// Largest sparse coefficient count admitted by one generalized rank query.
     pub max_linear_terms: usize,
     /// Limits for each canonical cohomology space.
     pub cohomology: CohomologyLimits,
@@ -186,7 +186,7 @@ mod tests {
             .unwrap()
     }
 
-    fn repeated_cycle_grid() -> DegreeRipsBifiltration {
+    fn cycle_grid(minimum_degrees: Vec<usize>) -> DegreeRipsBifiltration {
         let cycle = SparseDistanceMatrix::from_triplets(
             4,
             &[(0, 1, 1.0), (1, 2, 1.0), (2, 3, 1.0), (0, 3, 1.0)],
@@ -195,7 +195,7 @@ mod tests {
         DegreeRipsBifiltration::from_graph_on_grid(
             &cycle,
             vec![1.0, 2.0, 3.0],
-            vec![3, 0],
+            minimum_degrees,
             DegreeRipsParams {
                 threshold: Some(3.0),
                 ..DegreeRipsParams::default()
@@ -223,7 +223,7 @@ mod tests {
 
     #[test]
     fn repeated_graph_states_keep_exact_node_and_map_content() {
-        let degree_rips = repeated_cycle_grid();
+        let degree_rips = cycle_grid(vec![3, 0]);
         let module =
             BipersistenceModule::from_degree_rips(&degree_rips, 47, BipersistenceLimits::default())
                 .unwrap();
@@ -291,7 +291,7 @@ mod tests {
 
     #[test]
     fn repeated_states_still_count_every_node_and_map_term() {
-        let degree_rips = repeated_cycle_grid();
+        let degree_rips = cycle_grid(vec![3, 0]);
         let mut limits = BipersistenceLimits {
             max_total_rank: 2,
             ..BipersistenceLimits::default()
@@ -385,6 +385,62 @@ mod tests {
     }
 
     #[test]
+    fn rectangle_rank_respects_full_region_limits() {
+        let grid = cycle_grid(vec![3, 0]);
+        let rectangle =
+            BipersistenceRectangle::new(Bigrade::new(0, 1), Bigrade::new(2, 1)).unwrap();
+        let query = |max_linear_variables, max_linear_terms| {
+            let limits = BipersistenceLimits {
+                max_linear_variables,
+                max_linear_terms,
+                ..BipersistenceLimits::default()
+            };
+            BipersistenceModule::from_degree_rips(&grid, 47, limits)
+                .unwrap()
+                .rectangle_rank(rectangle)
+        };
+        // Each of the three comparable pairs contributes two terms to each system.
+        assert_eq!(query(3, 12).unwrap(), 1);
+        assert!(
+            query(3, 11)
+                .unwrap_err()
+                .to_string()
+                .contains("coefficient count")
+        );
+        assert!(
+            query(2, 100)
+                .unwrap_err()
+                .to_string()
+                .contains("direct-sum rank")
+        );
+    }
+
+    #[test]
+    fn constant_rectangle_counts_strict_comparable_pairs_on_both_axes() {
+        let grid = cycle_grid(vec![2, 1, 0]);
+        let rectangle =
+            BipersistenceRectangle::new(Bigrade::new(0, 0), Bigrade::new(2, 2)).unwrap();
+        let query = |max_linear_terms| {
+            let limits = BipersistenceLimits {
+                max_linear_variables: 9,
+                max_linear_terms,
+                ..BipersistenceLimits::default()
+            };
+            BipersistenceModule::from_degree_rips(&grid, 47, limits)
+                .unwrap()
+                .rectangle_rank(rectangle)
+        };
+        // Each axis has six weakly ordered pairs. Exclude nine diagonal pairs.
+        assert_eq!(query(108).unwrap(), 1);
+        assert!(
+            query(107)
+                .unwrap_err()
+                .to_string()
+                .contains("rectangle coefficient count exceeds the limit 107")
+        );
+    }
+
+    #[test]
     fn rectangle_rank_agrees_with_constant_cycle() {
         let cycle = SparseDistanceMatrix::from_triplets(
             4,
@@ -402,37 +458,92 @@ mod tests {
     }
 
     #[test]
-    fn connected_region_without_extrema_has_generalized_rank() {
-        let cycle = SparseDistanceMatrix::from_triplets(
-            4,
-            &[(0, 1, 1.0), (1, 2, 1.0), (2, 3, 1.0), (0, 3, 1.0)],
-        )
-        .unwrap();
-        let degree_rips = DegreeRipsBifiltration::from_graph_on_grid(
-            &cycle,
-            vec![1.0, 2.0, 3.0],
-            vec![2, 1, 0],
-            DegreeRipsParams {
-                threshold: Some(3.0),
-                ..DegreeRipsParams::default()
-            },
-        )
-        .unwrap();
-        let module =
-            BipersistenceModule::from_degree_rips(&degree_rips, 47, BipersistenceLimits::default())
-                .unwrap();
+    fn connected_region_without_extrema_counts_all_strict_comparable_pairs() {
+        let grid = cycle_grid(vec![2, 1, 0]);
         let region = BipersistenceRegion::new(vec![
             Bigrade::new(0, 1),
-            Bigrade::new(1, 1),
             Bigrade::new(1, 0),
-            Bigrade::new(2, 0),
+            Bigrade::new(1, 1),
+            Bigrade::new(1, 2),
+            Bigrade::new(2, 1),
         ])
         .unwrap();
-        assert_eq!(module.region_rank(&region).unwrap(), 1);
-
+        let module = |max_linear_variables, max_linear_terms| {
+            let limits = BipersistenceLimits {
+                max_linear_variables,
+                max_linear_terms,
+                ..BipersistenceLimits::default()
+            };
+            BipersistenceModule::from_degree_rips(&grid, 47, limits).unwrap()
+        };
+        // The five grades have eight strict comparable pairs and four covers.
+        assert_eq!(module(5, 32).region_rank(&region).unwrap(), 1);
+        assert!(
+            module(5, 31)
+                .region_rank(&region)
+                .unwrap_err()
+                .to_string()
+                .contains("rectangle coefficient count exceeds the limit 31")
+        );
+        assert!(
+            module(4, 0)
+                .region_rank(&region)
+                .unwrap_err()
+                .to_string()
+                .contains("region direct-sum rank exceeds the limit 4")
+        );
         let disconnected =
             BipersistenceRegion::new(vec![Bigrade::new(0, 1), Bigrade::new(1, 0)]).unwrap();
-        assert!(module.region_rank(&disconnected).is_err());
+        assert!(
+            module(0, 0)
+                .region_rank(&disconnected)
+                .unwrap_err()
+                .to_string()
+                .contains("connected comparability graph")
+        );
+    }
+
+    #[test]
+    fn zero_rank_constant_queries_accept_zero_caps() {
+        let grid = cycle_grid(vec![3, 0]);
+        let limits = BipersistenceLimits {
+            max_linear_variables: 0,
+            max_linear_terms: 0,
+            ..BipersistenceLimits::default()
+        };
+        let module = BipersistenceModule::from_degree_rips(&grid, 47, limits).unwrap();
+        let lower = Bigrade::new(0, 0);
+        let upper = Bigrade::new(2, 0);
+        let rectangle = BipersistenceRectangle::new(lower, upper).unwrap();
+        let region = BipersistenceRegion::new(vec![lower, upper]).unwrap();
+        assert_eq!(module.rectangle_rank(rectangle).unwrap(), 0);
+        assert_eq!(module.region_rank(&region).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_zero_rank_map_with_a_positive_rank_endpoint_still_costs_terms() {
+        let grid = cycle_grid(vec![3, 0]);
+        let mut limits = BipersistenceLimits {
+            max_linear_variables: 1,
+            max_linear_terms: 0,
+            ..BipersistenceLimits::default()
+        };
+        let module = BipersistenceModule::from_degree_rips(&grid, 47, limits).unwrap();
+        let lower = Bigrade::new(0, 0);
+        let upper = Bigrade::new(0, 1);
+        let singleton = BipersistenceRegion::new(vec![upper]).unwrap();
+        let region = BipersistenceRegion::new(vec![lower, upper]).unwrap();
+        assert_eq!(module.region_rank(&singleton).unwrap(), 1);
+        assert!(
+            module
+                .region_rank(&region)
+                .unwrap_err()
+                .to_string()
+                .contains("rectangle coefficient count exceeds the limit 0")
+        );
+        limits.max_linear_terms = 1;
+        let module = BipersistenceModule::from_degree_rips(&grid, 47, limits).unwrap();
+        assert_eq!(module.region_rank(&region).unwrap(), 0);
     }
 
     #[test]
@@ -458,6 +569,8 @@ mod tests {
 
     #[test]
     fn class_atlas_reports_ambiguous_extensions() {
+        use crate::{BipersistenceArtifact, BipersistenceArtifactLimits};
+
         let graph = SparseDistanceMatrix::from_triplets(
             7,
             &[
@@ -472,23 +585,50 @@ mod tests {
             ],
         )
         .unwrap();
-        let module = module(&graph, 47);
+        let grid = DegreeRipsBifiltration::from_graph_on_grid(
+            &graph,
+            vec![1.0, 2.0, 3.0],
+            vec![3, 2, 1, 0],
+            DegreeRipsParams::default(),
+        )
+        .unwrap();
+        let limits = BipersistenceArtifactLimits::default();
+        let (mut artifact, module) = BipersistenceArtifact::build(&grid, 47, limits).unwrap();
         let atlas = module
             .class_atlas(
-                Bigrade::new(1, 6),
+                Bigrade::new(0, 1),
                 &[BipersistenceTerm {
                     basis_index: 0,
-                    coefficient: 1,
+                    coefficient: 7,
                 }],
             )
             .unwrap();
-        let extension = atlas
-            .extensions
-            .iter()
-            .find(|extension| extension.grade == Bigrade::new(2, 6))
-            .unwrap();
+        assert_eq!(atlas.extensions.len(), 9);
+        let extension = &atlas.extensions[3];
         assert_eq!(extension.kind, ClassExtensionKind::Ambiguous);
+        assert!(!extension.class.is_empty());
         assert_eq!(extension.ambiguity.len(), 1);
+        for (i, repeated) in atlas.extensions[3..].iter().enumerate() {
+            assert_eq!(repeated.grade, Bigrade::new(1 + i / 3, 1 + i % 3));
+            assert_eq!(repeated.class, extension.class);
+            assert_eq!(repeated.ambiguity, extension.ambiguity);
+        }
+        assert_eq!(atlas.regions.len(), 2);
+        assert_eq!(atlas.regions[1].grades.len(), 6);
+        artifact
+            .record_class_atlas(&module, &atlas, limits)
+            .unwrap();
+        let bytes = artifact.encode(limits).unwrap();
+        let decoded = BipersistenceArtifact::decode(&bytes, limits).unwrap();
+        assert_eq!(decoded.class_atlases(), &[atlas]);
+        #[cfg(holos_repository_tests)]
+        {
+            use holos_tda_check::{BipersistenceProofLimits, verify_bipersistence};
+
+            let checked =
+                verify_bipersistence(&bytes, BipersistenceProofLimits::default()).unwrap();
+            assert_eq!(checked.class_atlases, 1);
+        }
     }
 
     #[test]

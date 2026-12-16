@@ -17,5 +17,5 @@ pub use model::{ArtifactError, CollapseArtifact, DecodeLimits};
 pub(crate) use primitives::graph_digest;
 
 const MAGIC: &[u8; 8] = b"HOLOSCOL";
-const WIRE_VERSION: u16 = 1;
+const WIRE_VERSION: u16 = 2;
 const F64_BITS_CODEC: u8 = 1;

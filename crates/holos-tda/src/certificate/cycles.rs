@@ -1,14 +1,17 @@
 //! Geometric H1 cycle witnesses derived from a checked reduction.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
-use crate::{Cocycle, CriticalPair, SparseDistanceMatrix};
+use crate::distances::Distances;
+use crate::{Cocycle, CriticalPair, Diagram, RipsParams, SparseDistanceMatrix};
 
-use super::model::{
-    CertificateError, CertificateLimits, CertificateResult, ChangeColumn, ReductionCertificate,
-};
-use super::reduction::{FilteredComplex, SparseColumn};
-use super::verify::{CheckedReductions, checked_threshold, inverse_mod};
+use super::build::check_compute_diagram;
+#[cfg(test)]
+use super::model::ReductionCertificate;
+use super::model::{CertificateError, CertificateLimits, CertificateResult, ChangeColumn};
+use super::reduction::FilteredComplex;
+use super::stream::{WitnessColumns, witness_columns};
+use super::verify::{BoundaryProduct, checked_threshold, inverse_mod, validate_header};
 
 /// A geometric cycle and, for a finite pair, a chain that bounds it.
 ///
@@ -23,29 +26,36 @@ pub(crate) struct CycleWitness {
     pub(crate) bounding_chain: Vec<([usize; 3], u32)>,
 }
 
-pub(super) struct CheckedWitnessParts<'a> {
-    certificate: &'a ReductionCertificate,
-    complex: &'a FilteredComplex,
-    checked: &'a CheckedReductions,
+/// The diagram, critical pairs, and cocycle must come from the same H1 computation.
+pub(crate) fn build_cycle_witness(
+    input: &SparseDistanceMatrix,
+    params: &RipsParams,
+    diagram: &Diagram,
+    critical_pairs: &[CriticalPair],
+    selected: &Cocycle,
+    limits: CertificateLimits,
+) -> CertificateResult<CycleWitness> {
+    let modulus = params.modulus;
+    validate_header(input, 1, modulus, limits)?;
+    let threshold = checked_threshold(params.threshold)?;
+    let complex = FilteredComplex::build(input, threshold, limits)?;
+    let (columns, checked) = witness_columns(&complex, modulus, critical_pairs, limits)?;
+    check_compute_diagram(diagram, &checked)?;
+    let terminal =
+        checked_terminal_scale(input, threshold, modulus, critical_pairs, selected, limits)?;
+    extract_from_checked(
+        &complex,
+        &columns,
+        terminal,
+        modulus,
+        critical_pairs,
+        selected,
+        limits,
+    )
 }
 
-impl<'a> CheckedWitnessParts<'a> {
-    pub(super) fn new(
-        certificate: &'a ReductionCertificate,
-        complex: &'a FilteredComplex,
-        checked: &'a CheckedReductions,
-    ) -> Self {
-        Self {
-            certificate,
-            complex,
-            checked,
-        }
-    }
-}
-
-/// Extract a witness from an existing checked reduction.
 #[cfg(test)]
-fn cycle_witness_from_certificate(
+pub(crate) fn cycle_witness_from_certificate(
     certificate: &ReductionCertificate,
     input: &SparseDistanceMatrix,
     threshold: f64,
@@ -54,67 +64,6 @@ fn cycle_witness_from_certificate(
     selected: &Cocycle,
     limits: CertificateLimits,
 ) -> CertificateResult<CycleWitness> {
-    let threshold = validate_witness_request(
-        certificate,
-        input,
-        threshold,
-        modulus,
-        critical_pairs,
-        selected,
-        limits,
-    )?;
-    let (complex, checked) = certificate.verify_parts(input, limits)?;
-    let parts = CheckedWitnessParts::new(certificate, &complex, &checked);
-    extract_from_checked(
-        input,
-        threshold,
-        modulus,
-        critical_pairs,
-        selected,
-        limits,
-        &parts,
-    )
-}
-
-/// Extract a witness from reduction parts checked during construction.
-pub(super) fn cycle_witness_from_checked(
-    parts: CheckedWitnessParts<'_>,
-    input: &SparseDistanceMatrix,
-    threshold: f64,
-    modulus: u32,
-    critical_pairs: &[CriticalPair],
-    selected: &Cocycle,
-    limits: CertificateLimits,
-) -> CertificateResult<CycleWitness> {
-    let threshold = validate_witness_request(
-        parts.certificate,
-        input,
-        threshold,
-        modulus,
-        critical_pairs,
-        selected,
-        limits,
-    )?;
-    extract_from_checked(
-        input,
-        threshold,
-        modulus,
-        critical_pairs,
-        selected,
-        limits,
-        &parts,
-    )
-}
-
-fn validate_witness_request(
-    certificate: &ReductionCertificate,
-    input: &SparseDistanceMatrix,
-    threshold: f64,
-    modulus: u32,
-    critical_pairs: &[CriticalPair],
-    selected: &Cocycle,
-    limits: CertificateLimits,
-) -> CertificateResult<f64> {
     let threshold = checked_threshold(Some(threshold))?;
     if checked_threshold(certificate.threshold())?.to_bits() != threshold.to_bits() {
         return Err(CertificateError::new(
@@ -126,6 +75,30 @@ fn validate_witness_request(
             "cycle witness modulus differs from the reduction certificate",
         ));
     }
+    let terminal =
+        checked_terminal_scale(input, threshold, modulus, critical_pairs, selected, limits)?;
+    certificate.verify(input, limits)?;
+    let complex = FilteredComplex::build(input, threshold, limits)?;
+    let columns = WitnessColumns::from_certificate(&complex, certificate)?;
+    extract_from_checked(
+        &complex,
+        &columns,
+        terminal,
+        modulus,
+        critical_pairs,
+        selected,
+        limits,
+    )
+}
+
+fn checked_terminal_scale(
+    input: &SparseDistanceMatrix,
+    threshold: f64,
+    modulus: u32,
+    critical_pairs: &[CriticalPair],
+    selected: &Cocycle,
+    limits: CertificateLimits,
+) -> CertificateResult<f64> {
     if critical_pairs.len() > limits.max_bars {
         return Err(CertificateError::new(format!(
             "{} critical pairs exceed the limit {}",
@@ -134,43 +107,24 @@ fn validate_witness_request(
         )));
     }
     check_selected(input, threshold, modulus, selected, limits)?;
-    Ok(threshold)
+    Ok(input.max_distance().min(threshold))
 }
 
 fn extract_from_checked(
-    input: &SparseDistanceMatrix,
-    threshold: f64,
+    complex: &FilteredComplex,
+    columns: &WitnessColumns,
+    terminal_scale: f64,
     modulus: u32,
     critical_pairs: &[CriticalPair],
     selected: &Cocycle,
     limits: CertificateLimits,
-    parts: &CheckedWitnessParts<'_>,
 ) -> CertificateResult<CycleWitness> {
     let search = WitnessSearch {
-        complex: parts.complex,
-        checked: parts.checked,
-        certificate: parts.certificate,
-        edge_positions: parts
-            .complex
-            .edges
-            .iter()
-            .enumerate()
-            .map(|(index, edge)| (edge.vertices, index))
-            .collect(),
-        triangle_positions: parts
-            .complex
-            .triangles
-            .iter()
-            .enumerate()
-            .map(|(index, triangle)| (triangle.vertices, index))
-            .collect(),
+        complex,
+        columns,
         selected_coefficients: selected_coefficients(selected),
         selected_scale_bits: selected.scale.to_bits(),
-        terminal_scale: input
-            .edges()
-            .map(|(_, _, value)| value)
-            .fold(0.0, f64::max)
-            .min(threshold),
+        terminal_scale,
         modulus,
         limits,
     };
@@ -181,7 +135,7 @@ fn extract_from_checked(
             continue;
         };
         saw_matching_scale = true;
-        if let Some(witness) = search.normalize_candidate(pair, &candidate)? {
+        if let Some(witness) = search.normalize_candidate(pair, candidate)? {
             return Ok(witness);
         }
     }
@@ -197,10 +151,7 @@ fn extract_from_checked(
 
 struct WitnessSearch<'a> {
     complex: &'a FilteredComplex,
-    checked: &'a CheckedReductions,
-    certificate: &'a ReductionCertificate,
-    edge_positions: HashMap<[usize; 2], usize>,
-    triangle_positions: HashMap<[usize; 3], usize>,
+    columns: &'a WitnessColumns,
     selected_coefficients: BTreeMap<(usize, usize), u64>,
     selected_scale_bits: u64,
     terminal_scale: f64,
@@ -210,47 +161,40 @@ struct WitnessSearch<'a> {
 
 impl<'a> WitnessSearch<'a> {
     fn candidate_for_pair(&self, pair: &CriticalPair) -> CertificateResult<Option<Candidate>> {
-        let (birth_index, death_index) = pair_positions(
-            pair,
-            self.complex,
-            &self.edge_positions,
-            &self.triangle_positions,
-        )?;
+        let (birth_index, death_index) = pair_positions(pair, self.complex)?;
         let candidate_scale = representative_scale(death_index, self.complex, self.terminal_scale)?;
         if self.selected_scale_bits != candidate_scale.to_bits() {
             return Ok(None);
         }
-        Ok(Some(self.build_candidate(
-            pair,
-            birth_index,
-            death_index,
-        )?))
-    }
-
-    fn build_candidate(
-        &self,
-        pair: &CriticalPair,
-        birth_index: usize,
-        death_index: Option<usize>,
-    ) -> CertificateResult<Candidate> {
-        match death_index {
+        let candidate = match death_index {
             Some(death_index) => self.finite_candidate(pair, birth_index, death_index),
             None => self.essential_candidate(pair, birth_index),
-        }
+        }?;
+        Ok(Some(candidate))
     }
 
     fn normalize_candidate(
         &self,
         pair: &CriticalPair,
-        candidate: &Candidate,
+        candidate: Candidate,
     ) -> CertificateResult<Option<CycleWitness>> {
-        let pairing_value = pairing(&self.selected_coefficients, &candidate.cycle, self.modulus);
+        let Candidate {
+            mut cycle,
+            mut bounding_chain,
+        } = candidate;
+        let pairing_value = pairing(&self.selected_coefficients, &cycle, self.modulus);
         if pairing_value == 0 {
             return Ok(None);
         }
-        let factor = inverse_mod(pairing_value, self.modulus as u64);
-        let cycle = scale_cycle(&candidate.cycle, factor, self.modulus);
-        let bounding_chain = scale_chain(&candidate.bounding_chain, factor, self.modulus);
+        let modulus = u64::from(self.modulus);
+        let factor = inverse_mod(pairing_value, modulus);
+        let scale = |coefficient: u32| (u64::from(coefficient) * factor % modulus) as u32;
+        for (_, _, coefficient) in &mut cycle {
+            *coefficient = scale(*coefficient);
+        }
+        for (_, coefficient) in &mut bounding_chain {
+            *coefficient = scale(*coefficient);
+        }
         check_scaled_boundary(&cycle, &bounding_chain, self.modulus)?;
         if pairing(&self.selected_coefficients, &cycle, self.modulus) != 1 {
             return Err(CertificateError::new(
@@ -270,16 +214,10 @@ impl<'a> WitnessSearch<'a> {
         birth_index: usize,
         death_index: usize,
     ) -> CertificateResult<Candidate> {
-        let reduced = finite_reduced_column(birth_index, death_index, self.checked)?;
-        let transform = self
-            .certificate
-            .triangle_columns()
-            .get(death_index)
-            .ok_or_else(|| CertificateError::new("death triangle has no change column"))?;
-        // The checked factorization gives boundary(transform) = reduced. The
-        // reduced triangle column is therefore the cycle bounded by this chain.
+        let (reduced, transform) = finite_reduced_column(birth_index, death_index, self.columns)?;
+        // The checked factorization gives boundary(transform) = reduced.
         let cycle = edge_terms(
-            reduced,
+            reduced.iter().copied(),
             self.complex,
             birth_index,
             "finite birth cycle",
@@ -306,36 +244,27 @@ impl<'a> WitnessSearch<'a> {
         pair: &CriticalPair,
         birth_index: usize,
     ) -> CertificateResult<Candidate> {
-        let reduced = self
-            .checked
-            .reduced_edges
-            .get(birth_index)
-            .ok_or_else(|| CertificateError::new("birth edge is outside the reduction"))?;
-        if !reduced.0.is_empty() {
+        if !self.columns.is_birth(birth_index)? {
             return Err(CertificateError::new(
                 "essential critical pair has a nonzero reduced edge column",
             ));
         }
         let transform = self
-            .certificate
-            .edge_columns()
-            .get(birth_index)
-            .ok_or_else(|| CertificateError::new("birth edge has no change column"))?;
+            .columns
+            .edges
+            .get(&birth_index)
+            .ok_or_else(|| CertificateError::new("critical birth edge is not essential"))?;
         if target_coefficient(&transform.terms, birth_index) != Some(1) {
             return Err(CertificateError::new(
                 "essential birth cycle is not unit triangular at its birth edge",
             ));
         }
-        // A zero reduced edge column makes its change column a cycle directly;
-        // no second reduction is needed for an essential candidate.
+        // The zero reduced column gives boundary(transform) = 0.
         let cycle = edge_terms(
-            &SparseColumn(
-                transform
-                    .terms
-                    .iter()
-                    .map(|term| (term.index, term.coefficient as u64))
-                    .collect(),
-            ),
+            transform
+                .terms
+                .iter()
+                .map(|term| (term.index, u64::from(term.coefficient))),
             self.complex,
             birth_index,
             "essential birth cycle",
@@ -368,27 +297,20 @@ fn representative_scale(
 fn finite_reduced_column(
     birth_index: usize,
     death_index: usize,
-    checked: &CheckedReductions,
-) -> CertificateResult<&SparseColumn> {
-    let birth_reduced = checked
-        .reduced_edges
-        .get(birth_index)
-        .ok_or_else(|| CertificateError::new("birth edge is outside the reduction"))?;
-    if !birth_reduced.0.is_empty() {
+    columns: &WitnessColumns,
+) -> CertificateResult<&(BoundaryProduct, ChangeColumn)> {
+    if !columns.is_birth(birth_index)? {
         return Err(CertificateError::new(
             "finite critical pair has a nonzero reduced birth edge column",
         ));
     }
-    let reduced = checked
-        .reduced_triangles
-        .get(death_index)
-        .ok_or_else(|| CertificateError::new("death triangle is outside the reduction"))?;
-    if reduced.pivot().map(|(index, _)| index) != Some(birth_index) {
-        return Err(CertificateError::new(
-            "critical pair does not match the reduced death column",
-        ));
-    }
-    Ok(reduced)
+    columns
+        .triangles
+        .get(&death_index)
+        .filter(|(column, _)| column.last().is_some_and(|&(row, _)| row == birth_index))
+        .ok_or_else(|| {
+            CertificateError::new("critical pair does not match the reduced death column")
+        })
 }
 
 fn check_unit_death_transform(
@@ -406,8 +328,6 @@ fn check_unit_death_transform(
 fn pair_positions(
     pair: &CriticalPair,
     complex: &FilteredComplex,
-    edge_positions: &HashMap<[usize; 2], usize>,
-    triangle_positions: &HashMap<[usize; 3], usize>,
 ) -> CertificateResult<(usize, Option<usize>)> {
     let birth: [usize; 2] = pair
         .birth
@@ -421,8 +341,9 @@ fn pair_positions(
             "critical birth edge is not in increasing vertex order",
         ));
     }
-    let birth_index = *edge_positions
-        .get(&birth)
+    let birth_index = *complex
+        .edge_rows
+        .get(&(u, v))
         .ok_or_else(|| CertificateError::new("critical birth edge is not in the filtration"))?;
     if complex.edges[birth_index].value.to_bits() != pair.birth.value.to_bits() {
         return Err(CertificateError::new(
@@ -442,7 +363,7 @@ fn pair_positions(
                         "critical death triangle is not in increasing vertex order",
                     ));
                 }
-                let index = *triangle_positions.get(&vertices).ok_or_else(|| {
+                let index = complex.triangle_position(vertices).ok_or_else(|| {
                     CertificateError::new("critical death triangle is not in the filtration")
                 })?;
                 if complex.triangles[index].value.to_bits() != death.value.to_bits() {
@@ -505,18 +426,19 @@ fn selected_coefficients(selected: &Cocycle) -> BTreeMap<(usize, usize), u64> {
 }
 
 fn edge_terms(
-    column: &SparseColumn,
+    column: impl ExactSizeIterator<Item = (usize, u64)>,
     complex: &FilteredComplex,
     maximum_index: usize,
     label: &str,
     modulus: u32,
 ) -> CertificateResult<Vec<(usize, usize, u32)>> {
-    if column.0.is_empty() {
+    let term_count = column.len();
+    if term_count == 0 {
         return Err(CertificateError::new(format!("{label} is empty")));
     }
     let mut previous = None;
-    let mut terms = Vec::with_capacity(column.0.len());
-    for (&index, &coefficient) in &column.0 {
+    let mut terms = Vec::with_capacity(term_count);
+    for (index, coefficient) in column {
         if index > maximum_index || previous.is_some_and(|value| value >= index) {
             return Err(CertificateError::new(format!(
                 "{label} does not follow the filtered simplex order"
@@ -564,7 +486,7 @@ fn triangle_terms(
             .triangles
             .get(term.index)
             .ok_or_else(|| CertificateError::new(format!("{label} names an absent triangle")))?;
-        terms.push((triangle.vertices, term.coefficient));
+        terms.push((triangle.vertices(&complex.edges), term.coefficient));
         previous = Some(term.index);
     }
     Ok(terms)
@@ -572,8 +494,8 @@ fn triangle_terms(
 
 fn target_coefficient(terms: &[super::model::CertificateTerm], target: usize) -> Option<u32> {
     terms
-        .iter()
-        .find(|term| term.index == target)
+        .last()
+        .filter(|term| term.index == target)
         .map(|term| term.coefficient)
 }
 
@@ -615,35 +537,6 @@ fn pairing(
     cycle.iter().fold(0, |sum, &(u, v, coefficient)| {
         (sum + selected.get(&(u, v)).copied().unwrap_or(0) * coefficient as u64) % modulus
     })
-}
-
-fn scale_cycle(
-    cycle: &[(usize, usize, u32)],
-    factor: u64,
-    modulus: u32,
-) -> Vec<(usize, usize, u32)> {
-    cycle
-        .iter()
-        .map(|&(u, v, coefficient)| {
-            (
-                u,
-                v,
-                ((coefficient as u64 * factor) % modulus as u64) as u32,
-            )
-        })
-        .collect()
-}
-
-fn scale_chain(chain: &[([usize; 3], u32)], factor: u64, modulus: u32) -> Vec<([usize; 3], u32)> {
-    chain
-        .iter()
-        .map(|&(vertices, coefficient)| {
-            (
-                vertices,
-                ((coefficient as u64 * factor) % modulus as u64) as u32,
-            )
-        })
-        .collect()
 }
 
 fn check_chain_boundary(
@@ -717,37 +610,14 @@ fn chain_boundary(chain: &[([usize; 3], u32)], modulus: u32) -> BTreeMap<(usize,
     let mut boundary = BTreeMap::new();
     for &([u, v, w], coefficient) in chain {
         let coefficient = coefficient as u64;
-        add_edge_coefficient(&mut boundary, (v, w), coefficient, modulus);
-        add_edge_coefficient(&mut boundary, (u, w), modulus as u64 - coefficient, modulus);
-        add_edge_coefficient(&mut boundary, (u, v), coefficient, modulus);
+        add_coefficient(&mut boundary, (v, w), coefficient, modulus);
+        add_coefficient(&mut boundary, (u, w), modulus as u64 - coefficient, modulus);
+        add_coefficient(&mut boundary, (u, v), coefficient, modulus);
     }
     boundary
 }
 
-fn add_edge_coefficient(
-    map: &mut BTreeMap<(usize, usize), u64>,
-    edge: (usize, usize),
-    coefficient: u64,
-    modulus: u32,
-) {
-    add_coefficient_at(map, edge, coefficient % modulus as u64, modulus);
-}
-
-fn add_coefficient_at(
-    map: &mut BTreeMap<(usize, usize), u64>,
-    key: (usize, usize),
-    coefficient: u64,
-    modulus: u32,
-) {
-    let next = (map.get(&key).copied().unwrap_or(0) + coefficient) % modulus as u64;
-    if next == 0 {
-        map.remove(&key);
-    } else {
-        map.insert(key, next);
-    }
-}
-
-fn add_coefficient(map: &mut BTreeMap<usize, u64>, key: usize, coefficient: u64, modulus: u32) {
+fn add_coefficient<K: Ord>(map: &mut BTreeMap<K, u64>, key: K, coefficient: u64, modulus: u32) {
     let next = (map.get(&key).copied().unwrap_or(0) + coefficient) % modulus as u64;
     if next == 0 {
         map.remove(&key);
@@ -768,7 +638,7 @@ fn previous_float_checked(value: f64) -> CertificateResult<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{RipsParams, rips_persistence_with_classes_sparse};
+    use crate::{CriticalSimplex, rips_persistence_with_classes_sparse};
 
     fn finite_square() -> SparseDistanceMatrix {
         SparseDistanceMatrix::from_triplets(
@@ -783,6 +653,103 @@ mod tests {
             ],
         )
         .unwrap()
+    }
+
+    #[test]
+    fn witness_checks_pairs_only_when_the_search_reaches_them() {
+        let input = finite_square();
+        let params = RipsParams::new(1).with_modulus(5);
+        let profile = rips_persistence_with_classes_sparse(&input, &params).unwrap();
+        let space = &profile.spaces[0];
+        let selected = &space.basis[0].cocycle;
+        let build = |pairs: &[CriticalPair]| {
+            build_cycle_witness(
+                &input,
+                &params,
+                &profile.diagram,
+                pairs,
+                selected,
+                CertificateLimits::default(),
+            )
+        };
+        let expected = build(&space.critical_pairs).unwrap();
+        let good = space.critical_pairs[0].clone();
+        let mut bad = good.clone();
+        bad.birth.vertices.clear();
+        assert_eq!(build(&[good.clone(), bad.clone()]).unwrap(), expected);
+        assert_eq!(
+            build(&[bad, good]).unwrap_err().message(),
+            "critical birth simplex is not an edge"
+        );
+        let mut wrong_death = expected.pair;
+        wrong_death.death.as_mut().unwrap().vertices = vec![0, 1, 2];
+        assert_eq!(
+            build(&[wrong_death]).unwrap_err().message(),
+            "critical pair does not match the reduced death column"
+        );
+    }
+
+    #[test]
+    fn diagram_and_selected_cocycle_checks_precede_pair_resolution() {
+        let input = finite_square();
+        let params = RipsParams::new(1).with_modulus(5);
+        let profile = rips_persistence_with_classes_sparse(&input, &params).unwrap();
+        let space = &profile.spaces[0];
+        let mut bad = space.critical_pairs[0].clone();
+        bad.birth.vertices.clear();
+        let mut selected = space.basis[0].cocycle.clone();
+        selected.modulus = 3;
+        let limits = CertificateLimits {
+            max_bars: profile.diagram.bars.len(),
+            ..CertificateLimits::default()
+        };
+        let error = |diagram: &Diagram, pairs: &[CriticalPair]| {
+            build_cycle_witness(&input, &params, diagram, pairs, &selected, limits).unwrap_err()
+        };
+        let too_many = vec![bad.clone(); limits.max_bars + 1];
+        assert!(
+            error(&Diagram::default(), &too_many)
+                .message()
+                .contains("diagram differs from the compute engine")
+        );
+        assert_eq!(
+            error(&profile.diagram, &too_many).message(),
+            "6 critical pairs exceed the limit 5"
+        );
+        assert_eq!(
+            error(&profile.diagram, &[bad]).message(),
+            "selected cocycle modulus differs from the witness field"
+        );
+    }
+
+    #[test]
+    fn finite_pair_positions_searches_equal_weight_triangles_by_rank() {
+        let input = finite_square();
+        let complex = FilteredComplex::build(&input, 2.0, CertificateLimits::default()).unwrap();
+        assert!(
+            complex
+                .triangles
+                .iter()
+                .all(|triangle| triangle.value == 2.0)
+        );
+        let pair = CriticalPair {
+            birth: CriticalSimplex {
+                vertices: vec![0, 1],
+                value: 1.0,
+            },
+            death: Some(CriticalSimplex {
+                vertices: vec![1, 2, 3],
+                value: 2.0,
+            }),
+        };
+
+        let (birth_index, death_index) = pair_positions(&pair, &complex).unwrap();
+
+        assert_eq!(complex.edges[birth_index].vertices, [0, 1]);
+        assert_eq!(
+            complex.triangles[death_index.unwrap()].vertices(&complex.edges),
+            [1, 2, 3]
+        );
     }
 
     #[test]
@@ -814,6 +781,73 @@ mod tests {
             chain_boundary(&witness.bounding_chain, 5),
             edge_map(&witness.cycle)
         );
+    }
+
+    #[test]
+    fn essential_witness_rejects_a_triangle_pivot_with_nonzero_pairing() {
+        // The two squares are homologous at the last scale. At equal birth
+        // weights, reverse colex puts (0, 4) before (0, 3).
+        let cases = [(1.5, 2.0, 3, 4), (1.0, 2.0, 4, 3), (1.0, 1.0, 4, 3)];
+        let limits = CertificateLimits::default();
+        for (weight, death, survivor, killed) in cases {
+            let input = SparseDistanceMatrix::from_triplets(
+                5,
+                &[
+                    (0, 1, 0.5),
+                    (1, 2, 0.5),
+                    (2, 3, 1.0),
+                    (0, 3, 1.0),
+                    (2, 4, weight),
+                    (0, 4, weight),
+                    (3, 4, death),
+                ],
+            )
+            .unwrap();
+            for modulus in [2, 5] {
+                let params = RipsParams::new(1)
+                    .with_modulus(modulus)
+                    .with_threshold(death);
+                let profile = rips_persistence_with_classes_sparse(&input, &params).unwrap();
+                let space = profile
+                    .spaces
+                    .iter()
+                    .find(|space| space.interval.is_essential())
+                    .unwrap();
+                let selected = &space.basis[0].cocycle;
+                let certificate = ReductionCertificate::build(&input, &params, limits).unwrap();
+                let witness = |pairs: &[CriticalPair]| {
+                    let streamed = build_cycle_witness(
+                        &input,
+                        &params,
+                        &profile.diagram,
+                        pairs,
+                        selected,
+                        limits,
+                    );
+                    let full = cycle_witness_from_certificate(
+                        &certificate,
+                        &input,
+                        death,
+                        modulus,
+                        pairs,
+                        selected,
+                        limits,
+                    );
+                    assert_eq!(streamed, full);
+                    streamed
+                };
+                let good = space.critical_pairs[0].clone();
+                assert_eq!(good.birth.vertices, [0, survivor]);
+                let mut bad = good.clone();
+                bad.birth.vertices = vec![0, killed];
+                bad.birth.value = input.get(0, killed);
+                assert_eq!(witness(&[good.clone(), bad.clone()]).unwrap().pair, good);
+                assert_eq!(
+                    witness(&[bad, good]).unwrap_err().message(),
+                    "critical birth edge is not essential"
+                );
+            }
+        }
     }
 
     #[test]

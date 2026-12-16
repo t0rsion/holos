@@ -2,6 +2,7 @@ use sha2::{Digest, Sha256};
 
 use crate::certificate::{CertificateError, CertificateLimits};
 use crate::field::is_prime;
+use crate::wire::{put_f64, put_u16, put_u32, put_usize};
 use crate::{CriticalPair, PersistentClass, SparseDistanceMatrix};
 
 use super::{
@@ -9,69 +10,93 @@ use super::{
     VERSION,
 };
 
-/// Encode the artifact payload followed by its SHA-256 digest.
 impl PersistentClassArtifact {
     /// Encode canonical `HOLOSPC` version 1 bytes.
     ///
     /// Resource limits are checked for every call. Semantic fields were
     /// validated when the private artifact was built.
     pub fn encode(&self, limits: CertificateLimits) -> Result<Vec<u8>, CertificateError> {
-        validate_encode_limits(self, limits)?;
-        let payload_len = encoded_payload_len(self)?;
-        validate_encoded_length(payload_len, limits)?;
-        let payload = encode_payload(self, payload_len)?;
-        debug_assert_eq!(payload.len(), payload_len);
-        let digest: [u8; 32] = Sha256::digest(&payload).into();
-        let mut output = payload;
-        output.extend_from_slice(&digest);
+        let class = self.encoding(limits)?;
+        let mut output = Vec::with_capacity(class.len());
+        class.append_to(&mut output)?;
         Ok(output)
+    }
+
+    pub(crate) fn encoding(
+        &self,
+        limits: CertificateLimits,
+    ) -> Result<ClassEncoding<'_>, CertificateError> {
+        let len = checked_length(self, limits)?;
+        super::build::count_triangles(
+            &self.source,
+            self.threshold.unwrap_or(f64::INFINITY),
+            limits.max_triangles,
+        )?;
+        Ok(ClassEncoding {
+            artifact: self,
+            len,
+        })
     }
 }
 
-fn validate_encode_limits(
+/// A class whose encoded length, including the digest, fits the caller's limits.
+pub(crate) struct ClassEncoding<'a> {
+    artifact: &'a PersistentClassArtifact,
+    len: usize,
+}
+
+impl ClassEncoding<'_> {
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(crate) fn append_to(self, output: &mut Vec<u8>) -> Result<(), CertificateError> {
+        let start = output.len();
+        let artifact = self.artifact;
+        encode_header(output, artifact)?;
+        encode_source(output, artifact)?;
+        encode_threshold(output, artifact.threshold);
+        encode_class_header(output, artifact)?;
+        encode_cocycle(output, &artifact.class)?;
+        encode_pair(output, &artifact.critical_pair)?;
+        encode_cycle(output, &artifact.cycle)?;
+        encode_chain(output, &artifact.bounding_chain)?;
+        let digest = Sha256::digest(&output[start..]);
+        output.extend_from_slice(&digest);
+        debug_assert_eq!(output.len() - start, self.len);
+        Ok(())
+    }
+}
+
+fn checked_length(
     artifact: &PersistentClassArtifact,
     limits: CertificateLimits,
-) -> Result<(), CertificateError> {
+) -> Result<usize, CertificateError> {
     validate_artifact_limits(&artifact.source, limits)?;
     validate_total_terms(artifact, limits)?;
     validate_chain_limit(artifact, limits)?;
-    super::build::count_triangles(
-        &artifact.source,
-        artifact.threshold.unwrap_or(f64::INFINITY),
-        limits.max_triangles,
+    let terms = checked_add(artifact.class.cocycle.terms.len(), artifact.cycle.len())?;
+    let length = encoded_len(
+        artifact.source.num_edges(),
+        artifact.threshold.is_some(),
+        terms,
+        artifact.critical_pair.death.is_some(),
+        artifact.bounding_chain.len(),
     )?;
-    Ok(())
+    check_bytes(length, limits)
 }
 
-fn validate_encoded_length(
-    payload_len: usize,
+pub(super) fn check_bytes(
+    length: usize,
     limits: CertificateLimits,
-) -> Result<(), CertificateError> {
-    let total = payload_len
-        .checked_add(32)
-        .ok_or_else(|| certificate_error("persistent class artifact byte count overflows"))?;
-    if total > limits.max_bytes {
-        return Err(certificate_error(
-            "persistent class artifact exceeds its byte limit",
-        ));
+) -> Result<usize, CertificateError> {
+    if length > limits.max_bytes {
+        return Err(certificate_error(format!(
+            "persistent class artifact exceeds its byte limit of {} bytes. It needs at least {length} bytes",
+            limits.max_bytes
+        )));
     }
-    Ok(())
-}
-
-pub(super) fn encode_payload(
-    artifact: &PersistentClassArtifact,
-    capacity: usize,
-) -> Result<Vec<u8>, CertificateError> {
-    let mut output = Vec::with_capacity(capacity);
-    encode_header(&mut output, artifact)?;
-    encode_source(&mut output, artifact)?;
-    encode_threshold(&mut output, artifact.threshold);
-    encode_class_header(&mut output, artifact)?;
-    encode_cocycle(&mut output, &artifact.class)?;
-    encode_pair(&mut output, &artifact.critical_pair)?;
-    encode_cycle(&mut output, &artifact.cycle)?;
-    encode_chain(&mut output, &artifact.bounding_chain)?;
-    Ok(output)
+    Ok(length)
 }
 
 fn encode_header(
@@ -82,11 +107,8 @@ fn encode_header(
     put_u16(output, VERSION);
     output.push(F64_BITS_CODEC);
     put_u32(output, artifact.class.cocycle.modulus);
-    put_u64(output, to_u64(artifact.source.len(), "vertex count")?);
-    put_u64(
-        output,
-        to_u64(artifact.source.num_edges(), "source edge count")?,
-    );
+    put_usize(output, artifact.source.len(), "vertex count")?;
+    put_usize(output, artifact.source.num_edges(), "source edge count")?;
     Ok(())
 }
 
@@ -95,9 +117,9 @@ fn encode_source(
     artifact: &PersistentClassArtifact,
 ) -> Result<(), CertificateError> {
     for (u, v, value) in artifact.source.edges() {
-        put_u64(output, to_u64(u, "source edge endpoint")?);
-        put_u64(output, to_u64(v, "source edge endpoint")?);
-        put_u64(output, value.to_bits());
+        put_usize(output, u, "source edge endpoint")?;
+        put_usize(output, v, "source edge endpoint")?;
+        put_f64(output, value);
     }
     Ok(())
 }
@@ -108,64 +130,31 @@ fn encode_class_header(
 ) -> Result<(), CertificateError> {
     output.extend_from_slice(artifact.class.group_id.as_bytes());
     output.extend_from_slice(artifact.class.id.as_bytes());
-    put_u64(output, to_u64(artifact.class.basis_index, "basis index")?);
-    put_u64(output, artifact.class.interval.birth.to_bits());
-    put_u64(output, artifact.class.interval.death.to_bits());
-    put_u64(output, artifact.class.cocycle.scale.to_bits());
+    put_usize(output, artifact.class.basis_index, "basis index")?;
+    put_f64(output, artifact.class.interval.birth);
+    put_f64(output, artifact.class.interval.death);
+    put_f64(output, artifact.class.cocycle.scale);
     Ok(())
 }
 
-fn encoded_payload_len(artifact: &PersistentClassArtifact) -> Result<usize, CertificateError> {
-    let mut length = 8 + 2 + 1 + 4 + 8 + 8;
-    add_payload_component(&mut length, source_bytes(artifact))?;
-    length = checked_add(length, threshold_bytes(artifact.threshold))?;
-    add_payload_component(&mut length, class_bytes(artifact))?;
-    length = checked_add(length, pair_bytes(artifact))?;
-    add_payload_component(&mut length, cycle_bytes(artifact))?;
-    add_payload_component(&mut length, chain_bytes(artifact))?;
-    Ok(length)
-}
+pub(super) const SOURCE_EDGE_BYTES: usize = 24;
 
-fn add_payload_component(
-    length: &mut usize,
-    component: Result<usize, CertificateError>,
-) -> Result<(), CertificateError> {
-    let component = component?;
-    *length = checked_add(*length, component)?;
-    Ok(())
-}
-
-fn source_bytes(artifact: &PersistentClassArtifact) -> Result<usize, CertificateError> {
-    checked_mul(artifact.source.num_edges(), 24)
-}
-
-fn threshold_bytes(threshold: Option<f64>) -> usize {
-    threshold.map_or(1, |_| 9)
-}
-
-fn class_bytes(artifact: &PersistentClassArtifact) -> Result<usize, CertificateError> {
-    let mut length = 32 + 32 + 8 + 8 + 8 + 8;
-    length = checked_add(
-        length,
-        collection_with_count_bytes(artifact.class.cocycle.terms.len(), 20)?,
-    )?;
-    Ok(length)
-}
-
-fn pair_bytes(artifact: &PersistentClassArtifact) -> usize {
-    16 + 1 + artifact.critical_pair.death.as_ref().map_or(0, |_| 24)
-}
-
-fn cycle_bytes(artifact: &PersistentClassArtifact) -> Result<usize, CertificateError> {
-    collection_with_count_bytes(artifact.cycle.len(), 20)
-}
-
-fn chain_bytes(artifact: &PersistentClassArtifact) -> Result<usize, CertificateError> {
-    collection_with_count_bytes(artifact.bounding_chain.len(), 28)
-}
-
-fn collection_with_count_bytes(count: usize, width: usize) -> Result<usize, CertificateError> {
-    checked_add(8, checked_mul(count, width)?)
+pub(super) fn encoded_len(
+    edges: usize,
+    has_threshold: bool,
+    edge_terms: usize,
+    finite_death: bool,
+    triangles: usize,
+) -> Result<usize, CertificateError> {
+    let header = 8 + 2 + 1 + 4 + 8 + 8;
+    let threshold = if has_threshold { 9 } else { 1 };
+    let class = 32 + 32 + 8 + 8 + 8 + 8;
+    let pair = 16 + 1 + if finite_death { 24 } else { 0 };
+    // The cocycle, cycle, and chain each start with a count. The digest comes last.
+    let fixed = header + threshold + class + pair + 3 * 8 + 32;
+    let source = checked_add(fixed, checked_mul(edges, SOURCE_EDGE_BYTES)?)?;
+    let terms = checked_add(source, checked_mul(edge_terms, 20)?)?;
+    checked_add(terms, checked_mul(triangles, 28)?)
 }
 
 fn checked_mul(left: usize, right: usize) -> Result<usize, CertificateError> {
@@ -183,19 +172,16 @@ fn encode_threshold(output: &mut Vec<u8>, threshold: Option<f64>) {
         None => output.push(0),
         Some(value) => {
             output.push(1);
-            put_u64(output, value.to_bits());
+            put_f64(output, value);
         }
     }
 }
 
 fn encode_cocycle(output: &mut Vec<u8>, class: &PersistentClass) -> Result<(), CertificateError> {
-    put_u64(
-        output,
-        to_u64(class.cocycle.terms.len(), "cocycle term count")?,
-    );
+    put_usize(output, class.cocycle.terms.len(), "cocycle term count")?;
     for term in &class.cocycle.terms {
-        put_u64(output, to_u64(term.u, "cocycle endpoint")?);
-        put_u64(output, to_u64(term.v, "cocycle endpoint")?);
+        put_usize(output, term.u, "cocycle endpoint")?;
+        put_usize(output, term.v, "cocycle endpoint")?;
         put_u32(output, term.coefficient);
     }
     Ok(())
@@ -203,16 +189,16 @@ fn encode_cocycle(output: &mut Vec<u8>, class: &PersistentClass) -> Result<(), C
 
 fn encode_pair(output: &mut Vec<u8>, pair: &CriticalPair) -> Result<(), CertificateError> {
     let [u, v] = [pair.birth.vertices[0], pair.birth.vertices[1]];
-    put_u64(output, to_u64(u, "birth endpoint")?);
-    put_u64(output, to_u64(v, "birth endpoint")?);
+    put_usize(output, u, "birth endpoint")?;
+    put_usize(output, v, "birth endpoint")?;
     match &pair.death {
         None => output.push(0),
         Some(death) => {
             let [u, v, w] = [death.vertices[0], death.vertices[1], death.vertices[2]];
             output.push(1);
-            put_u64(output, to_u64(u, "death vertex")?);
-            put_u64(output, to_u64(v, "death vertex")?);
-            put_u64(output, to_u64(w, "death vertex")?);
+            put_usize(output, u, "death vertex")?;
+            put_usize(output, v, "death vertex")?;
+            put_usize(output, w, "death vertex")?;
         }
     }
     Ok(())
@@ -222,10 +208,10 @@ fn encode_cycle(
     output: &mut Vec<u8>,
     cycle: &[PersistenceCycleTerm],
 ) -> Result<(), CertificateError> {
-    put_u64(output, to_u64(cycle.len(), "cycle term count")?);
+    put_usize(output, cycle.len(), "cycle term count")?;
     for term in cycle {
-        put_u64(output, to_u64(term.u, "cycle endpoint")?);
-        put_u64(output, to_u64(term.v, "cycle endpoint")?);
+        put_usize(output, term.u, "cycle endpoint")?;
+        put_usize(output, term.v, "cycle endpoint")?;
         put_u32(output, term.coefficient);
     }
     Ok(())
@@ -235,10 +221,10 @@ fn encode_chain(
     output: &mut Vec<u8>,
     chain: &[PersistenceTriangleTerm],
 ) -> Result<(), CertificateError> {
-    put_u64(output, to_u64(chain.len(), "bounding-chain term count")?);
+    put_usize(output, chain.len(), "bounding-chain term count")?;
     for term in chain {
         for &vertex in &term.vertices {
-            put_u64(output, to_u64(vertex, "bounding-chain vertex")?);
+            put_usize(output, vertex, "bounding-chain vertex")?;
         }
         put_u32(output, term.coefficient);
     }
@@ -249,9 +235,7 @@ pub(super) fn validate_for_build(
     artifact: &PersistentClassArtifact,
     limits: CertificateLimits,
 ) -> Result<(), CertificateError> {
-    validate_artifact_limits(&artifact.source, limits)?;
-    validate_total_terms(artifact, limits)?;
-    validate_chain_limit(artifact, limits)?;
+    checked_length(artifact, limits)?;
     validate_semantics(artifact)
 }
 
@@ -272,20 +256,7 @@ fn validate_artifact_limits(
     source: &SparseDistanceMatrix,
     limits: CertificateLimits,
 ) -> Result<(), CertificateError> {
-    if source.len() > limits.max_vertices {
-        return Err(certificate_error(format!(
-            "{} source vertices exceed the limit {}",
-            source.len(),
-            limits.max_vertices
-        )));
-    }
-    if source.num_edges() > limits.max_edges {
-        return Err(certificate_error(format!(
-            "{} source edges exceed the limit {}",
-            source.num_edges(),
-            limits.max_edges
-        )));
-    }
+    super::build::validate_source_limits(source.len(), source.num_edges(), limits)?;
     if limits.max_dimension < 1 {
         return Err(certificate_error(
             "persistent H1 artifacts require a dimension limit of at least 1",
@@ -787,22 +758,6 @@ fn check_total_terms(count: usize, maximum: usize, kind: &str) -> Result<(), Cer
     } else {
         Ok(())
     }
-}
-
-fn to_u64(value: usize, name: &str) -> Result<u64, CertificateError> {
-    u64::try_from(value).map_err(|_| certificate_error(format!("{name} does not fit in u64")))
-}
-
-fn put_u16(output: &mut Vec<u8>, value: u16) {
-    output.extend_from_slice(&value.to_be_bytes());
-}
-
-fn put_u32(output: &mut Vec<u8>, value: u32) {
-    output.extend_from_slice(&value.to_be_bytes());
-}
-
-fn put_u64(output: &mut Vec<u8>, value: u64) {
-    output.extend_from_slice(&value.to_be_bytes());
 }
 
 fn certificate_error(message: impl Into<String>) -> CertificateError {

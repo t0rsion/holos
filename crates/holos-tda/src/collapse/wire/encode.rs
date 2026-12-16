@@ -1,24 +1,27 @@
-use super::super::{
-    CollapseCertificate, CollapseCompleteness, CollapseObjective, RemovalStep, SchedulePosition,
-};
+use super::super::{CollapseCertificate, RemovalStep};
 use super::model::{ArtifactError, CollapseArtifact};
-use super::primitives::{put_optional_f64, put_optional_u64, put_u16, put_u32, put_u64, put_usize};
+use super::primitives::put_optional_f64;
 use super::{F64_BITS_CODEC, MAGIC, WIRE_VERSION};
+use crate::wire::{put_f64, put_u16, put_u32, put_usize};
 
 pub(super) fn encode_header(
     out: &mut Vec<u8>,
     artifact: &CollapseArtifact,
     output_count: usize,
 ) -> Result<(), ArtifactError> {
+    if artifact.certificate.algorithm_version() != 1 {
+        return Err(ArtifactError::new(format!(
+            "unknown algorithm version {}",
+            artifact.certificate.algorithm_version()
+        )));
+    }
     encode_prefix(out);
     encode_metadata_prefix(out, &artifact.certificate);
     encode_graph_counts(out, &artifact.certificate)?;
-    put_optional_u64(out, artifact.certificate.work_limit());
-    put_u64(out, artifact.certificate.work_used());
     out.extend_from_slice(&artifact.input_digest);
     out.extend_from_slice(&artifact.output_digest);
     put_usize(out, artifact.certificate.steps().len(), "step count")?;
-    put_usize(out, output_count, "output edge count")
+    Ok(put_usize(out, output_count, "output edge count")?)
 }
 
 fn encode_prefix(out: &mut Vec<u8>) {
@@ -29,25 +32,8 @@ fn encode_prefix(out: &mut Vec<u8>) {
 
 fn encode_metadata_prefix(out: &mut Vec<u8>, certificate: &CollapseCertificate) {
     put_u32(out, certificate.algorithm_version());
-    out.push(objective_tag(certificate.objective()));
-    out.push(completeness_tag(certificate.completeness()));
     put_optional_f64(out, certificate.requested_threshold());
-    put_u64(out, certificate.terminal_level().to_bits());
-}
-
-fn objective_tag(objective: Option<CollapseObjective>) -> u8 {
-    match objective {
-        None => 0,
-        Some(CollapseObjective::H1) => 1,
-        Some(CollapseObjective::H2) => 2,
-    }
-}
-
-fn completeness_tag(completeness: CollapseCompleteness) -> u8 {
-    match completeness {
-        CollapseCompleteness::CompleteFixedPoint => 0,
-        CollapseCompleteness::BudgetLimited => 1,
-    }
+    put_f64(out, certificate.terminal_level());
 }
 
 fn encode_graph_counts(
@@ -56,7 +42,11 @@ fn encode_graph_counts(
 ) -> Result<(), ArtifactError> {
     put_usize(out, certificate.vertex_count(), "vertex count")?;
     put_usize(out, certificate.input_edge_count(), "input edge count")?;
-    put_usize(out, certificate.output_edge_count(), "output edge count")
+    Ok(put_usize(
+        out,
+        certificate.output_edge_count(),
+        "output edge count",
+    )?)
 }
 
 pub(super) fn encode_output_edges(
@@ -66,7 +56,7 @@ pub(super) fn encode_output_edges(
     for &(u, v, value) in edges {
         put_usize(out, u, "edge endpoint")?;
         put_usize(out, v, "edge endpoint")?;
-        put_u64(out, value.to_bits());
+        put_f64(out, value);
     }
     Ok(())
 }
@@ -82,25 +72,15 @@ fn encode_step(out: &mut Vec<u8>, step: &RemovalStep) -> Result<(), ArtifactErro
     let (u, v) = step.edge();
     put_usize(out, u, "step endpoint")?;
     put_usize(out, v, "step endpoint")?;
-    put_u64(out, step.value().to_bits());
-    let (kind, number) = encode_schedule_position(step.position());
-    out.push(kind);
-    put_usize(out, number, "schedule position")?;
+    put_f64(out, step.value());
+    put_usize(out, step.pass(), "pass")?;
     encode_witnesses(out, step.witnesses())
-}
-
-fn encode_schedule_position(position: SchedulePosition) -> (u8, usize) {
-    match position {
-        SchedulePosition::Pass(number) => (1, number),
-        SchedulePosition::Round(number) => (2, number),
-        SchedulePosition::Sequence(number) => (3, number),
-    }
 }
 
 fn encode_witnesses(out: &mut Vec<u8>, witnesses: &[(f64, usize)]) -> Result<(), ArtifactError> {
     put_usize(out, witnesses.len(), "witness count")?;
     for &(start, apex) in witnesses {
-        put_u64(out, start.to_bits());
+        put_f64(out, start);
         put_usize(out, apex, "witness apex")?;
     }
     Ok(())

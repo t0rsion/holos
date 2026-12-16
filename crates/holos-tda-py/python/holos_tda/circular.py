@@ -1,13 +1,14 @@
-from numbers import Integral
-
 from . import _core
 from ._coerce import (
     _cocycle,
-    _condensed_rows,
-    _float_values,
+    _condensed,
+    _condensed_from_square,
+    _integer,
+    _is_integer,
+    _n_jobs,
     _persistent_class_input,
     _points,
-    _square_rows,
+    _real,
     _triplets,
 )
 
@@ -20,22 +21,21 @@ def _integral_lift(rows):
     if rows is None:
         return None
     try:
-        rows = list(rows)
+        rows = iter(rows)
     except TypeError as error:
         raise TypeError(
             "integral_lift must be an iterable of (u, v, coefficient) rows"
         ) from error
-    if not rows:
-        raise ValueError("integral_lift must contain at least one row")
-
     result = [_integral_lift_row(row, index) for index, row in enumerate(rows)]
+    if not result:
+        raise ValueError("integral_lift must contain at least one row")
     _validate_integral_lift_order(result)
     return result
 
 
 def _integral_lift_argument(rows, modulus, other):
     result = _integral_lift(rows)
-    if result is not None and other is not None and int(modulus) == 2:
+    if result is not None and other is not None and _integer(modulus, "modulus") == 2:
         raise ValueError(
             "modulus 2 continuation is unsupported with a supplied lift; "
             "continuation uses automatic lifting on the other graph, which "
@@ -52,7 +52,7 @@ def _integral_lift_row(row, index):
 
 
 def _integral_lift_values(row, index):
-    if isinstance(row, (str, bytes)):
+    if isinstance(row, (str, bytes, bytearray)):
         raise TypeError(f"integral_lift row {index} must contain three integer values")
     try:
         values = tuple(row)
@@ -62,15 +62,13 @@ def _integral_lift_values(row, index):
         ) from error
     if len(values) != 3:
         raise ValueError(f"integral_lift row {index} must contain three values")
-    if any(
-        isinstance(value, bool) or not isinstance(value, Integral) for value in values
-    ):
+    if not all(_is_integer(value) for value in values):
         raise TypeError(f"integral_lift row {index} must contain three integer values")
     return tuple(int(value) for value in values)
 
 
 def _validate_integral_lift_edge(u, v, index):
-    if u < 0 or v < 0 or u >= v:
+    if not 0 <= u < v:
         raise ValueError(f"integral_lift row {index} must satisfy 0 <= u < v")
 
 
@@ -82,7 +80,7 @@ def _validate_integral_lift_coefficient(coefficient, index):
 
 
 def _validate_integral_lift_order(rows):
-    if any(left[:2] >= right[:2] for left, right in zip(rows, rows[1:])):
+    if any(rows[i - 1][:2] >= rows[i][:2] for i in range(1, len(rows))):
         raise ValueError("integral_lift rows must be in ascending edge order")
 
 
@@ -123,6 +121,83 @@ def _circular_result(raw):
     }
 
 
+def _optional_triplets(other_triplets):
+    if other_triplets is None:
+        return None, 0
+    return _triplets(other_triplets)
+
+
+def _optional_points(other):
+    if other is None:
+        return None, 0, 0
+    return _points(other)
+
+
+def _condensed_source(data):
+    buf, count = data
+    return buf, 0, count
+
+
+def _optional_condensed(other):
+    if other is None:
+        return None, 0, 0
+    return _condensed_source(_condensed(other))
+
+
+def _square_condensed_inputs(distances, other):
+    data, size = _condensed_from_square(distances)
+    if other is None:
+        return _condensed_source(data), (None, 0, 0)
+    other_data, _ = _condensed_from_square(
+        other, "other must have the same square shape as distances", size
+    )
+    return _condensed_source(data), _condensed_source(other_data)
+
+
+def _circular_rows_result(
+    source,
+    data,
+    cocycle,
+    scale,
+    modulus,
+    tolerance,
+    max_iterations,
+    other,
+    integral,
+    n_jobs=1,
+):
+    raw = _core.circular_from_rows(
+        source,
+        *data,
+        cocycle,
+        _real(scale, "scale"),
+        _integer(modulus, "modulus"),
+        _real(tolerance, "tolerance"),
+        _integer(max_iterations, "max_iterations"),
+        _n_jobs(n_jobs),
+        *other,
+        integral,
+    )
+    return _circular_result(raw)
+
+
+def _circular_class_result(
+    source, data, persistent_class, tolerance, max_iterations, other, integral,
+    n_jobs=1,
+):
+    raw = _core.circular_from_class(
+        source,
+        *data,
+        persistent_class,
+        _real(tolerance, "tolerance"),
+        _integer(max_iterations, "max_iterations"),
+        _n_jobs(n_jobs),
+        *other,
+        integral,
+    )
+    return _circular_result(raw)
+
+
 def circular_sparse(
     n,
     triplets,
@@ -144,20 +219,15 @@ def circular_sparse(
     lifting on the other graph.
     """
     integral = _integral_lift_argument(integral_lift, modulus, other_triplets)
-    raw = _core.circular_sparse(
-        int(n),
-        _triplets(triplets),
+    buf, count = _triplets(triplets)
+    other_buf, other_count = _optional_triplets(other_triplets)
+    n = _integer(n, "n")
+    return _circular_rows_result(
+        "sparse", (buf, n, count),
         _cocycle(cocycle),
-        float(scale),
-        int(modulus),
-        float(tolerance),
-        int(max_iterations),
-        None
-        if other_triplets is None
-        else _triplets(other_triplets),
-        integral,
+        scale, modulus, tolerance, max_iterations,
+        (other_buf, n, other_count), integral,
     )
-    return _circular_result(raw)
 
 
 def circular_sparse_class(
@@ -181,41 +251,14 @@ def circular_sparse_class(
     integral = _integral_lift_argument(
         integral_lift, persistent_class[2], other_triplets
     )
-    raw = _core.circular_sparse_class(
-        int(n),
-        _triplets(triplets),
-        persistent_class,
-        tolerance,
-        max_iterations,
-        None
-        if other_triplets is None
-        else _triplets(other_triplets),
-        integral,
+    buf, count = _triplets(triplets)
+    other_buf, other_count = _optional_triplets(other_triplets)
+    n = _integer(n, "n")
+    return _circular_class_result(
+        "sparse", (buf, n, count),
+        persistent_class, tolerance, max_iterations,
+        (other_buf, n, other_count), integral,
     )
-    return _circular_result(raw)
-
-
-def _circular_condensed_result(
-    data,
-    cocycle,
-    scale,
-    modulus,
-    tolerance,
-    max_iterations,
-    other,
-    integral,
-):
-    raw = _core.circular_condensed(
-        data,
-        cocycle,
-        float(scale),
-        int(modulus),
-        float(tolerance),
-        int(max_iterations),
-        other,
-        integral,
-    )
-    return _circular_result(raw)
 
 
 def circular_condensed(
@@ -235,35 +278,12 @@ def circular_condensed(
     lifting on the other graph.
     """
     integral = _integral_lift_argument(integral_lift, modulus, other)
-    return _circular_condensed_result(
-        _float_values(data),
+    return _circular_rows_result(
+        "condensed", _condensed_source(_condensed(data)),
         _cocycle(cocycle),
-        scale,
-        modulus,
-        tolerance,
-        max_iterations,
-        None if other is None else _float_values(other),
-        integral,
+        scale, modulus, tolerance, max_iterations,
+        _optional_condensed(other), integral,
     )
-
-
-def _circular_condensed_class_result(
-    data,
-    persistent_class,
-    tolerance,
-    max_iterations,
-    other,
-    integral,
-):
-    raw = _core.circular_condensed_class(
-        data,
-        persistent_class,
-        tolerance,
-        max_iterations,
-        other,
-        integral,
-    )
-    return _circular_result(raw)
 
 
 def circular_condensed_class(
@@ -286,13 +306,10 @@ def circular_condensed_class(
     integral = _integral_lift_argument(
         integral_lift, persistent_class[2], other
     )
-    return _circular_condensed_class_result(
-        _float_values(data),
-        persistent_class,
-        tolerance,
-        max_iterations,
-        None if other is None else _float_values(other),
-        integral,
+    return _circular_class_result(
+        "condensed", _condensed_source(_condensed(data)),
+        persistent_class, tolerance, max_iterations,
+        _optional_condensed(other), integral,
     )
 
 
@@ -315,25 +332,12 @@ def circular_coordinates(
     2. Continuation still uses automatic lifting on the other graph.
     """
     integral = _integral_lift_argument(integral_lift, modulus, other)
-    rows = _square_rows(distances, "distances must be a square matrix")
-    other_rows = None
-    if other is not None:
-        other_rows = _square_rows(
-            other,
-            "other must have the same square shape as distances",
-            len(rows),
-        )
-    return _circular_condensed_result(
-        _float_values(_condensed_rows(rows)),
+    condensed, other_condensed = _square_condensed_inputs(distances, other)
+    return _circular_rows_result(
+        "condensed", condensed,
         _cocycle(cocycle),
-        scale,
-        modulus,
-        tolerance,
-        max_iterations,
-        None
-        if other_rows is None
-        else _float_values(_condensed_rows(other_rows)),
-        integral,
+        scale, modulus, tolerance, max_iterations,
+        other_condensed, integral,
     )
 
 
@@ -356,23 +360,11 @@ def circular_coordinates_class(
     """
     persistent_class = _persistent_class_input(persistent_class)
     integral = _integral_lift_argument(integral_lift, persistent_class[2], other)
-    rows = _square_rows(distances, "distances must be a square matrix")
-    other_rows = None
-    if other is not None:
-        other_rows = _square_rows(
-            other,
-            "other must have the same square shape as distances",
-            len(rows),
-        )
-    return _circular_condensed_class_result(
-        _float_values(_condensed_rows(rows)),
-        persistent_class,
-        tolerance,
-        max_iterations,
-        None
-        if other_rows is None
-        else _float_values(_condensed_rows(other_rows)),
-        integral,
+    condensed, other_condensed = _square_condensed_inputs(distances, other)
+    return _circular_class_result(
+        "condensed", condensed,
+        persistent_class, tolerance, max_iterations,
+        other_condensed, integral,
     )
 
 
@@ -383,7 +375,7 @@ def circular_points(
     modulus=47,
     tolerance=1e-10,
     max_iterations=10_000,
-    threads=1,
+    n_jobs=1,
     other=None,
     integral_lift=None,
 ):
@@ -394,20 +386,14 @@ def circular_points(
     lifting on the other graph.
     """
     integral = _integral_lift_argument(integral_lift, modulus, other)
-    raw = _core.circular_points(
-        _points(points),
+    data = _points(points)
+    other_data = _optional_points(other)
+    return _circular_rows_result(
+        "points", data,
         _cocycle(cocycle),
-        float(scale),
-        int(modulus),
-        float(tolerance),
-        int(max_iterations),
-        int(threads),
-        None
-        if other is None
-        else _points(other),
-        integral,
+        scale, modulus, tolerance, max_iterations,
+        other_data, integral, n_jobs=n_jobs,
     )
-    return _circular_result(raw)
 
 
 def circular_points_class(
@@ -415,7 +401,7 @@ def circular_points_class(
     persistent_class,
     tolerance=1e-10,
     max_iterations=10_000,
-    threads=1,
+    n_jobs=1,
     other=None,
     integral_lift=None,
 ):
@@ -431,13 +417,8 @@ def circular_points_class(
     integral = _integral_lift_argument(
         integral_lift, persistent_class[2], other
     )
-    raw = _core.circular_points_class(
-        _points(points),
-        persistent_class,
-        tolerance,
-        max_iterations,
-        threads,
-        None if other is None else _points(other),
-        integral,
+    return _circular_class_result(
+        "points", _points(points),
+        persistent_class, tolerance, max_iterations,
+        _optional_points(other), integral, n_jobs=n_jobs,
     )
-    return _circular_result(raw)

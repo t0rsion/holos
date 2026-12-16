@@ -1,9 +1,0 @@
-[package]
-name = "program-bench"
-version = "0.9.0"
-edition = "2024"
-rust-version = "1.85"
-publish = false
-
-[dependencies]
-holos-tda = { path = "../holos-tda" }

@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .data import GraphCase, write_region, write_sparse_graph
+from .data import CASES, GraphCase, write_region, write_sparse_graph
 from .evidence import (
     RESEARCH_RE,
     parse_checker,
@@ -19,7 +19,9 @@ from .evidence import (
     reject_corruption,
     sha256,
     validate_evidence,
+    validate_source,
 )
+from .execution_support import require_success
 
 
 @dataclass
@@ -57,22 +59,6 @@ class StudyResult:
     research_bench_work: str
 
 
-def median_upper(values: Sequence[int]) -> int:
-    """Return the upper middle value from a nonempty run sample."""
-
-    if not values:
-        raise ValueError("cannot summarize an empty run sample")
-    return sorted(values)[len(values) // 2]
-
-
-def maximum(values: Sequence[int]) -> int:
-    """Return the largest value from a nonempty run sample."""
-
-    if not values:
-        raise ValueError("cannot summarize an empty run sample")
-    return max(values)
-
-
 def run_study(
     holos: Path,
     checker: Path,
@@ -86,7 +72,7 @@ def run_study(
         raise ValueError("repetitions must be positive")
     temporary_root.mkdir(parents=True, exist_ok=True)
     case_results = []
-    for case in _cases():
+    for case in CASES:
         case_results.append(
             _run_case(
                 case,
@@ -97,7 +83,7 @@ def run_study(
             )
         )
     circular_gate = _run_circular_modulus_gate(
-        _cases()[0], holos, temporary_root / "circular-modulus-gate"
+        CASES[0], holos, temporary_root / "circular-modulus-gate"
     )
     research_times, research_work = _run_research_bench(
         research_bench, repetitions, temporary_root / "research-bench"
@@ -108,12 +94,6 @@ def run_study(
         research_bench_times_ns=research_times,
         research_bench_work=research_work,
     )
-
-
-def _cases() -> tuple[GraphCase, ...]:
-    from .data import CASES
-
-    return CASES
 
 
 def _run_case(
@@ -134,11 +114,6 @@ def _run_case(
 
     producer_times = []
     checker_times = []
-    final_artifact = None
-    final_report = None
-    producer_evidence = None
-    checker_evidence = None
-    report_data = None
     artifact_digest = None
     report_digest = None
     for repetition in range(repetitions):
@@ -148,12 +123,12 @@ def _run_case(
             case, holos, graph_path, artifact_path, report_path, region_paths
         )
         elapsed, completed = _timed(producer_command)
-        _require_success(completed, "holos bipersistence")
+        require_success(completed, "holos bipersistence")
         producer_times.append(elapsed)
         producer_evidence = parse_producer(completed.stdout, case.name)
 
         elapsed, completed = _timed([str(checker), str(artifact_path)])
-        _require_success(completed, "holos-check")
+        require_success(completed, "holos-check")
         checker_times.append(elapsed)
         checker_evidence = parse_checker(completed.stdout, case.name)
 
@@ -167,12 +142,11 @@ def _run_case(
             raise RuntimeError(f"case {case.name}: repeated reports are not deterministic")
         artifact_digest = current_artifact_digest
         report_digest = current_report_digest
-        final_artifact = artifact_path
-        final_report = report_path
 
-    if final_artifact is None or final_report is None:
+    if artifact_digest is None:
         raise RuntimeError(f"case {case.name}: no artifact was produced")
-    corruption_rejected = reject_corruption(checker, final_artifact, directory)
+    validate_source(checker, artifact_path, case.vertex_count, case.edges)
+    corruption_rejected = reject_corruption(checker, artifact_path, directory)
     return CaseResult(
         case=case,
         producer_times_ns=producer_times,
@@ -267,7 +241,7 @@ def _run_research_bench(
     work = None
     for _ in range(repetitions):
         elapsed, completed = _timed([str(binary), "--reps", "1"])
-        _require_success(completed, "research-bench")
+        require_success(completed, "research-bench")
         times.append(elapsed)
         match = RESEARCH_RE.search(completed.stdout)
         if match is None:
@@ -294,15 +268,6 @@ def _timed(command: Sequence[str]) -> tuple[int, subprocess.CompletedProcess[str
         check=False,
     )
     return time.monotonic_ns() - started, completed
-
-
-def _require_success(completed: subprocess.CompletedProcess[str], label: str) -> None:
-    if completed.returncode == 0:
-        return
-    raise RuntimeError(
-        f"{label} failed with exit code {completed.returncode}: "
-        f"{completed.stdout}\n{completed.stderr}".strip()
-    )
 
 
 def _float_text(value: float) -> str:

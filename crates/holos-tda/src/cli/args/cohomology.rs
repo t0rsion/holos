@@ -1,16 +1,15 @@
-//! Cohomology, circular-coordinate, and kinetic command arguments.
+//! Cohomology and circular-coordinate command arguments.
 
 use std::path::PathBuf;
 
-use clap::Parser;
+use clap::Args;
 
-use super::{InputFormat, version_string};
+use super::GraphInput;
 
-#[derive(Parser)]
+#[derive(Args)]
 #[command(
-    name = "holos cohomology",
-    version = version_string(),
-    about = "Compute canonical fixed-scale cohomology and an optional exact relation"
+    about = "Compute canonical fixed-scale cohomology and an optional exact relation",
+    after_help = "With --homology-dim 1, use --cocycle FILE --basis N to export one cocycle. Pass the same graph, --at, and --modulus to holos circular."
 )]
 pub(crate) struct CohomologyCli {
     /// First input graph
@@ -20,7 +19,7 @@ pub(crate) struct CohomologyCli {
     pub(crate) other: Option<PathBuf>,
 
     /// Fixed filtration scale
-    #[arg(long = "at", value_name = "T")]
+    #[arg(long = "at", value_name = "T", value_parser = super::parse_scale)]
     pub(crate) scale: f64,
 
     /// Cohomology dimension
@@ -31,19 +30,24 @@ pub(crate) struct CohomologyCli {
     #[arg(long, value_name = "P", default_value_t = 2)]
     pub(crate) modulus: u32,
 
-    /// Input format. Inferred when omitted. Sparse is never inferred
-    #[arg(long, value_enum)]
-    pub(crate) format: Option<InputFormat>,
+    /// Write one H1 basis cocycle in Ripser orientation
+    #[arg(long, value_name = "FILE", requires = "basis")]
+    pub(crate) cocycle: Option<PathBuf>,
+
+    /// Zero-based H1 basis position for --cocycle
+    #[arg(long, value_name = "N", requires = "cocycle")]
+    pub(crate) basis: Option<usize>,
+
+    #[command(flatten)]
+    pub(crate) source: GraphInput,
 
     /// Worker budget for input parsing
     #[arg(long, value_name = "N", default_value_t = 1)]
     pub(crate) threads: usize,
 }
 
-#[derive(Parser)]
+#[derive(Args)]
 #[command(
-    name = "holos circular",
-    version = version_string(),
     about = "Build and certify a class-aware circular coordinate",
     after_help = "COCYCLE contains `u v coefficient` rows in Ripser orientation. With --class, it is the JSON written by --representatives. --integral-lift accepts signed `u v coefficient` rows. Automatic lifting needs an odd prime; a supplied lift also supports modulus 2 without --continue-to. Check OUTPUT with: holos-check OUTPUT"
 )]
@@ -59,7 +63,7 @@ pub(crate) struct CircularCli {
 
     /// Fixed filtration scale. Required for raw cocycle rows. A class record
     /// carries its own scale
-    #[arg(long = "at", value_name = "T")]
+    #[arg(long = "at", value_name = "T", value_parser = super::parse_scale)]
     pub(crate) scale: Option<f64>,
 
     /// Coefficient field used to produce raw cocycle rows. Default 47. A
@@ -96,9 +100,8 @@ pub(crate) struct CircularCli {
     #[arg(long, value_name = "N", default_value_t = 10_000)]
     pub(crate) max_iterations: usize,
 
-    /// Input format. Inferred when omitted. Sparse is never inferred
-    #[arg(long, value_enum)]
-    pub(crate) format: Option<InputFormat>,
+    #[command(flatten)]
+    pub(crate) source: GraphInput,
 
     /// Worker budget for input parsing
     #[arg(long, value_name = "N", default_value_t = 1)]
@@ -107,47 +110,4 @@ pub(crate) struct CircularCli {
     /// Largest accepted cocycle, class-record, or integral-lift file
     #[arg(long, value_name = "BYTES", default_value_t = 1usize << 30)]
     pub(crate) max_record_bytes: usize,
-}
-
-#[derive(Parser)]
-#[command(
-    name = "holos kinetic",
-    version = version_string(),
-    about = "Certify events in an affine edge-weight trajectory"
-)]
-pub(crate) struct KineticCli {
-    /// Text file with `u v intercept velocity` on each line
-    pub(crate) input: PathBuf,
-
-    /// Vertex count, including isolated vertices
-    #[arg(long, value_name = "N")]
-    pub(crate) vertices: usize,
-
-    /// First trajectory time
-    #[arg(long)]
-    pub(crate) start: f64,
-
-    /// Last trajectory time
-    #[arg(long)]
-    pub(crate) end: f64,
-
-    /// Fixed scale whose crossings are reported
-    #[arg(long = "at", value_name = "T")]
-    pub(crate) scale: Option<f64>,
-
-    /// Also compute class relations in this cohomology dimension
-    #[arg(long = "homology-dim", value_name = "D", requires = "scale")]
-    pub(crate) dimension: Option<usize>,
-
-    /// Coefficient field for class relations
-    #[arg(long, value_name = "P", default_value_t = 2)]
-    pub(crate) modulus: u32,
-
-    /// Write a checked `HOLOSZZ` fixed-scale zigzag artifact
-    #[arg(long, value_name = "FILE", requires = "scale", requires = "dimension")]
-    pub(crate) zigzag: Option<PathBuf>,
-
-    /// Largest accepted trajectory input or output artifact
-    #[arg(long, value_name = "BYTES", default_value_t = 1usize << 30)]
-    pub(crate) max_artifact_bytes: usize,
 }

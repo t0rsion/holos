@@ -94,6 +94,7 @@ fn record_class_claims(
         .map_err(|error| error.to_string())?;
     artifact
         .record_circular_family(module, &atlas, CircularCoordinateParams::default(), limits)
+        .map(drop)
         .map_err(|error| error.to_string())
 }
 
