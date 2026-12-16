@@ -68,19 +68,17 @@ fn parse_ascii_numbers(line: &str, mut push: impl FnMut(f64)) -> std::result::Re
     Ok(())
 }
 
-/// The smallest text a parse splits across workers. A split costs a pool
-/// build and one pass that counts the newlines of every chunk. Measured on
-/// this machine's E-cores with `engine-bench`, condensed input, two workers
-/// against serial: 1.48 ms to 0.89 ms at one mebibyte, and 0.168 ms to
-/// 0.149 ms at 128 kibibytes. The smaller file saves too little to pay for
-/// the split, so the parse takes it serially.
+/// Smaller windows rarely repay the cost of building a pool and counting lines.
 pub(super) const MIN_PARALLEL_BYTES: usize = 1 << 20;
 
 /// The worker count a parse of `text` runs under, given the caller's budget
 /// and the smallest text worth splitting.
 pub(super) fn parse_workers(text: &str, threads: usize, min_bytes: usize) -> usize {
     if threads > 1 && text.len() >= min_bytes {
-        threads
+        // Bound the chunk table before reserving a slice for each worker.
+        let chunk_bytes = (min_bytes / 8).max(1);
+        let chunks = text.len().div_ceil(chunk_bytes).max(1);
+        threads.min(chunks).min(rayon::max_num_threads())
     } else {
         1
     }
@@ -108,52 +106,6 @@ pub(super) fn line_chunks(text: &str, workers: usize) -> Vec<&str> {
     chunks
 }
 
-/// Split `text` into `workers` line chunks and map `parse_chunk` over them
-/// on `pool`, or inline when `pool` is `None`.
-///
-/// `parse_chunk` takes the 1-based number of the chunk's first line, counted
-/// from `first_line`, and the chunk text. Outputs come back in file order.
-/// The first error in file order is the one a caller reports. Line numbers
-/// cost one pass over the text, which counts the newlines of every chunk.
-pub(super) fn map_line_chunks<T: Send>(
-    pool: Option<&rayon::ThreadPool>,
-    text: &str,
-    first_line: usize,
-    workers: usize,
-    parse_chunk: impl Fn(usize, &str) -> T + Send + Sync,
-) -> (Vec<T>, usize) {
-    let chunks = line_chunks(text, workers);
-    let newlines = |chunk: &&str| count_newlines(chunk.as_bytes());
-    let counts: Vec<usize> = match pool {
-        Some(pool) => pool.install(|| chunks.par_iter().map(newlines).collect()),
-        None => chunks.iter().map(newlines).collect(),
-    };
-    let mut lineno = first_line;
-    let first_lines: Vec<usize> = counts
-        .iter()
-        .map(|count| {
-            let first = lineno;
-            lineno += count;
-            first
-        })
-        .collect();
-    let results = match pool {
-        Some(pool) => pool.install(|| {
-            chunks
-                .par_iter()
-                .zip(&first_lines)
-                .map(|(chunk, &first)| parse_chunk(first, chunk))
-                .collect()
-        }),
-        None => chunks
-            .iter()
-            .zip(&first_lines)
-            .map(|(chunk, &first)| parse_chunk(first, chunk))
-            .collect(),
-    };
-    (results, lineno - first_line)
-}
-
 /// Worker pool for one input, built once. Every reader and every text
 /// parser feeds windows through one of these; a text parser feeds one
 /// window.
@@ -176,6 +128,10 @@ impl Parse {
         }
     }
 
+    pub(super) fn workers(&self, text: &str) -> usize {
+        parse_workers(text, self.threads, self.min_bytes)
+    }
+
     /// Split `text` into line chunks on the pool, or parse it inline as one
     /// chunk when the budget is one or the text is small. Also returns the
     /// newlines in `text`.
@@ -185,19 +141,39 @@ impl Parse {
         first_line: usize,
         parse_chunk: impl Fn(usize, &str) -> T + Send + Sync,
     ) -> (Vec<T>, usize) {
-        let workers = parse_workers(text, self.threads, self.min_bytes);
+        let workers = self.workers(text);
         if workers <= 1 {
             let result = parse_chunk(first_line, text);
             return (vec![result], count_newlines(text.as_bytes()));
         }
+        let chunks = line_chunks(text, workers);
+        let mut numbered =
+            self.map_chunks(chunks, |chunk| (count_newlines(chunk.as_bytes()), chunk));
+        let mut next = first_line;
+        for (line, _) in &mut numbered {
+            let count = *line;
+            *line = next;
+            next += count;
+        }
+        let values = self.map_chunks(numbered, |(first, chunk)| parse_chunk(first, chunk));
+        (values, next - first_line)
+    }
+
+    /// Keep the result order even when chunks finish out of order.
+    pub(super) fn map_chunks<I: Send, T: Send>(
+        &mut self,
+        chunks: Vec<I>,
+        parse: impl Fn(I) -> T + Send + Sync,
+    ) -> Vec<T> {
         if self.pool.is_none() {
-            // A pool this small should always build; if it does not, the
-            // same chunks parse here and give the same answer.
             self.pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(workers)
+                .num_threads(chunks.len())
                 .build()
                 .ok();
         }
-        map_line_chunks(self.pool.as_ref(), text, first_line, workers, parse_chunk)
+        match &self.pool {
+            Some(pool) => pool.install(|| chunks.into_par_iter().map(parse).collect()),
+            None => chunks.into_iter().map(parse).collect(),
+        }
     }
 }

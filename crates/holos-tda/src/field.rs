@@ -28,14 +28,9 @@ pub(crate) struct Entry {
 /// coefficient in the low bits is only a tiebreak among equal indices, which
 /// lazy cancellation then combines.
 ///
-/// The key is the complement of the diameter bits over the payload. Every
-/// diameter is a maximum of validated distances, so it is not NaN, not
-/// negative, and has no negative zero. On those values the IEEE bit pattern
-/// read as `u64` orders as `total_cmp` does. Complementing it puts the
-/// largest diameter first. One comparison is one integer compare.
-/// `Coeffs::pack` debug-asserts the invariant, `bits_order_matches_total_cmp`
-/// pins it, and `bit_keys::heap_traces_agree_under_both_comparators` traces
-/// the cancellation against the field comparator it replaced.
+/// A validated diameter is nonnegative and has positive zero. Its bits
+/// have the same order as its value. Complementing the high word gives
+/// the smallest diameter the largest heap key.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct HeapEntry(u128);
 
@@ -126,20 +121,14 @@ pub(crate) trait Coeffs {
     /// Bits of the payload reserved for the coefficient; 0 for Z/2.
     fn coeff_bits(&self) -> u32;
 
-    /// Largest combinadic index the payload can hold without colliding with
-    /// the coefficient bits.
-    #[inline]
-    fn max_index(&self) -> u64 {
-        match self.coeff_bits() {
-            0 => u64::MAX,
-            b => (1u64 << (64 - b)) - 1,
-        }
-    }
+    /// The modulus of the field.
+    fn modulus(&self) -> u32;
 
     #[inline]
     fn pack(&self, diameter: f64, index: u64, coeff: u64) -> Entry {
         // The heap comparator compares diameters by bits, which needs this.
         debug_assert!(!diameter.is_nan() && diameter >= 0.0 && diameter.is_sign_positive());
+        debug_assert!(index <= u64::MAX >> self.coeff_bits());
         let mask = (1u64 << self.coeff_bits()) - 1;
         Entry {
             diameter,
@@ -189,6 +178,9 @@ impl Coeffs for Z2 {
     fn coeff_bits(&self) -> u32 {
         0
     }
+    fn modulus(&self) -> u32 {
+        2
+    }
     fn sign(&self, _k: usize) -> u64 {
         1
     }
@@ -217,6 +209,23 @@ impl Coeffs for Z2 {
     }
 }
 
+/// Fewest bits that hold a coefficient in 0..p, for an odd prime p.
+fn prime_coeff_bits(p: u64) -> u32 {
+    (u64::BITS - (p - 1).leading_zeros()).max(1)
+}
+
+/// Largest combinadic index an entry can hold over Z/modulus.
+///
+/// Z/p packs the coefficient into the low payload bits and leaves the rest
+/// for the index. Z/2 packs nothing.
+pub(crate) fn index_limit(modulus: u32) -> u64 {
+    if modulus <= 2 {
+        u64::MAX
+    } else {
+        (1u64 << (u64::BITS - prime_coeff_bits(u64::from(modulus)))) - 1
+    }
+}
+
 /// Z/p for an odd prime p: coefficients in 1..p, multiplicative inverses
 /// precomputed exactly as in ripser.
 pub(crate) struct Fp {
@@ -235,15 +244,20 @@ impl Fp {
             // The recurrence is valid only for prime p.
             inv[a as usize] = p - (inv[(p % a) as usize] * (p / a)) % p;
         }
-        // Fewest bits that hold a coefficient in 0..p.
-        let coeff_bits = (u64::BITS - (p - 1).leading_zeros()).max(1);
-        Self { p, coeff_bits, inv }
+        Self {
+            p,
+            coeff_bits: prime_coeff_bits(p),
+            inv,
+        }
     }
 }
 
 impl Coeffs for Fp {
     fn coeff_bits(&self) -> u32 {
         self.coeff_bits
+    }
+    fn modulus(&self) -> u32 {
+        self.p as u32
     }
     fn sign(&self, k: usize) -> u64 {
         if k & 1 == 1 { self.p - 1 } else { 1 }
@@ -343,8 +357,6 @@ mod tests {
         }
     }
 
-    // The heap pops the smallest entry, which is the largest diameter and
-    // then the smallest payload.
     #[test]
     fn heap_entry_orders_by_diameter_then_payload() {
         let mk = |diameter: f64, payload: u64| HeapEntry::new(Entry { diameter, payload });

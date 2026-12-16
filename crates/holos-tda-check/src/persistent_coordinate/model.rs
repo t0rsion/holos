@@ -1,7 +1,7 @@
 use crate::ProofBar;
-use crate::persistent_class::VerifiedPersistentClass;
-
+use crate::circular::{CheckedPotential, VerifiedPhases};
 use crate::cohomology::Edge;
+use crate::persistent_class::VerifiedPersistentClass;
 
 /// A checked harmonic coordinate bound to one persistent H1 class.
 #[derive(Debug, Clone, PartialEq)]
@@ -13,7 +13,7 @@ pub struct VerifiedPersistentCoordinate {
     active_edges: usize,
     relative_residual: f64,
     integral: Vec<VerifiedIntegralTerm>,
-    potential: Vec<f64>,
+    phases: VerifiedPhases,
     payload_digest: [u8; 32],
 }
 
@@ -46,6 +46,11 @@ impl VerifiedPersistentCoordinate {
     /// Return the checked persistent-class artifact.
     pub fn class(&self) -> &VerifiedPersistentClass {
         &self.class
+    }
+
+    /// Consume the coordinate and return its checked H1 class.
+    pub fn into_class(self) -> VerifiedPersistentClass {
+        self.class
     }
 
     /// Return the number of labeled vertices in the checked source.
@@ -95,16 +100,19 @@ impl VerifiedPersistentCoordinate {
 
     /// Return the checked gauge-fixed vertex potential.
     pub fn potential(&self) -> &[f64] {
-        &self.potential
+        &self.phases.potential
     }
 
     /// Return the canonical phase derived from the checked potential.
     pub fn phase(&self) -> Vec<f64> {
-        self.potential
-            .iter()
-            .copied()
-            .map(canonical_phase)
-            .collect()
+        self.component_phases().map(|(_, phase)| phase).collect()
+    }
+
+    /// Return `(root, phase)` pairs in vertex order at the representative scale.
+    ///
+    /// See [`VerifiedPhases::component_phases`] for the component origins.
+    pub fn component_phases(&self) -> impl ExactSizeIterator<Item = (usize, f64)> + '_ {
+        self.phases.component_phases()
     }
 
     /// Return the checked persistent interval.
@@ -118,17 +126,8 @@ impl VerifiedPersistentCoordinate {
     }
 }
 
-fn canonical_phase(value: f64) -> f64 {
-    let phase = value.rem_euclid(1.0);
-    if phase >= 1.0 || phase == 0.0 {
-        0.0
-    } else {
-        phase
-    }
-}
-
-pub(crate) struct DecodedPersistentCoordinate {
-    pub(crate) nested_bytes: Vec<u8>,
+pub(crate) struct DecodedPersistentCoordinate<'a> {
+    pub(crate) nested_bytes: &'a [u8],
     pub(crate) tolerance: f64,
     pub(crate) field_multiplier: u32,
     pub(crate) divisibility: u64,
@@ -137,12 +136,12 @@ pub(crate) struct DecodedPersistentCoordinate {
     pub(crate) payload_digest: [u8; 32],
 }
 
-impl DecodedPersistentCoordinate {
+impl DecodedPersistentCoordinate<'_> {
     pub(crate) fn into_verified(
         self,
         class: VerifiedPersistentClass,
         active_edges: usize,
-        relative_residual: f64,
+        checked: CheckedPotential,
     ) -> VerifiedPersistentCoordinate {
         let integral = self
             .integral
@@ -159,23 +158,13 @@ impl DecodedPersistentCoordinate {
             field_multiplier: self.field_multiplier,
             divisibility: self.divisibility,
             active_edges,
-            relative_residual,
+            relative_residual: checked.relative_residual,
             integral,
-            potential: self.potential,
+            phases: VerifiedPhases {
+                potential: self.potential,
+                roots: checked.roots,
+            },
             payload_digest: self.payload_digest,
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::canonical_phase;
-
-    #[test]
-    fn canonical_phase_normalizes_wrap_boundaries() {
-        assert_eq!(canonical_phase(-1e-17).to_bits(), 0.0f64.to_bits());
-        assert_eq!(canonical_phase(-0.0).to_bits(), 0.0f64.to_bits());
-        assert_eq!(canonical_phase(2.25), 0.25);
-        assert_eq!(canonical_phase(-0.25), 0.75);
     }
 }

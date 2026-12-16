@@ -32,7 +32,7 @@ pub(crate) fn measure(repetitions: usize) -> Result<Measurement, String> {
     }
     Ok(Measurement {
         family: "explicit",
-        case: "nonflag-cycle",
+        case: "four-cycle",
         producer: median(producer_times),
         checker: median(checker_times),
         artifact_bytes: final_bytes.len(),

@@ -2,16 +2,17 @@
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::PyBytes;
+use pyo3::types::{PyBytes, PyList};
 
 use holos_tda::{
     BipersistenceArtifact, BipersistenceArtifactLimits, BipersistenceModule,
-    BipersistenceRectangle, BipersistenceRegion, CircularCoordinateParams, DegreeRipsBifiltration,
-    DegreeRipsParams, SparseDistanceMatrix,
+    BipersistenceRectangle, BipersistenceRegion, CircularCoordinateFamily,
+    CircularCoordinateParams, DegreeRipsBifiltration, DegreeRipsParams,
 };
 
 mod records;
 
+use super::common::sparse_graph;
 use records::{
     ArtifactSummary, AtlasRecord, CircularFamilyRecord, Grade, MapRecord, Term, artifact_summary,
     atlas_record, family_record, from_grade, map_record, to_grade, to_terms,
@@ -22,11 +23,18 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyBipersistenceArtifact>()?;
     module.add_function(wrap_pyfunction!(degree_rips_bipersistence, module)?)?;
     module.add_function(wrap_pyfunction!(load_bipersistence_artifact, module)?)?;
-    Ok(())
+    module.add_function(wrap_pyfunction!(reopen_bipersistence_artifact, module)?)
 }
 
 fn to_error(error: impl std::fmt::Display) -> PyErr {
     PyValueError::new_err(error.to_string())
+}
+
+fn ranks(nodes: &[holos_tda::BipersistenceNode]) -> Vec<(usize, usize, usize)> {
+    nodes
+        .iter()
+        .map(|node| (node.grade.scale(), node.grade.density(), node.rank))
+        .collect()
 }
 
 /// A complete finite degree-Rips H1 module with checked derived queries.
@@ -60,11 +68,7 @@ impl PyBipersistence {
     /// Return `(scale_index, density_index, rank)` for every grid node.
     #[getter]
     fn node_ranks(&self) -> Vec<(usize, usize, usize)> {
-        self.module
-            .nodes()
-            .iter()
-            .map(|node| (node.grade.scale(), node.grade.density(), node.rank))
-            .collect()
+        ranks(self.module.nodes())
     }
 
     /// Return every horizontal and vertical cover map.
@@ -180,10 +184,7 @@ impl PyBipersistence {
             .with_tolerance(tolerance)
             .with_max_iterations(max_iterations);
         let family = self
-            .module
-            .circular_coordinate_family(&atlas, params)
-            .map_err(to_error)?;
-        self.artifact
+            .artifact
             .record_circular_family(&self.module, &atlas, params, self.limits)
             .map_err(to_error)?;
         Ok(family_record(&family))
@@ -207,11 +208,51 @@ impl PyBipersistence {
 #[pyclass(name = "BipersistenceArtifact")]
 pub(crate) struct PyBipersistenceArtifact {
     artifact: BipersistenceArtifact,
+    families: Vec<CircularCoordinateFamily>,
     limits: BipersistenceArtifactLimits,
 }
 
 #[pymethods]
 impl PyBipersistenceArtifact {
+    #[getter]
+    fn source<'py>(&self, py: Python<'py>) -> PyResult<(usize, Bound<'py, PyList>)> {
+        let (vertices, edges) = self.artifact.source();
+        Ok((vertices, PyList::new(py, edges)?))
+    }
+
+    /// Return the prime coefficient modulus.
+    #[getter]
+    fn modulus(&self) -> u32 {
+        self.artifact.modulus()
+    }
+
+    /// Return scale values in ascending order.
+    #[getter]
+    fn scales(&self) -> Vec<f64> {
+        self.artifact.scales().collect()
+    }
+
+    /// Return minimum-degree levels in descending order.
+    #[getter]
+    fn minimum_degrees(&self) -> Vec<usize> {
+        self.artifact.minimum_degrees().to_vec()
+    }
+
+    #[getter]
+    fn node_ranks(&self) -> Vec<(usize, usize, usize)> {
+        ranks(self.artifact.nodes())
+    }
+
+    #[getter]
+    fn cover_maps(&self) -> Vec<MapRecord> {
+        self.artifact.cover_maps().iter().map(map_record).collect()
+    }
+
+    #[getter]
+    fn circular_families(&self) -> Vec<CircularFamilyRecord> {
+        self.families.iter().map(family_record).collect()
+    }
+
     /// Return canonical artifact bytes.
     #[getter]
     fn bytes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
@@ -280,18 +321,20 @@ impl PyBipersistenceArtifact {
 
 /// Build a checked finite degree-Rips H1 module from weighted sparse edges.
 #[pyfunction]
-#[pyo3(signature = (n, triplets, threshold=None, modulus=47, *, scales=None, minimum_degrees=None))]
+#[pyo3(signature = (n, triplets, num_triplets, threshold=None, modulus=47, *, scales=None, minimum_degrees=None))]
+#[allow(clippy::too_many_arguments)]
 fn degree_rips_bipersistence(
     py: Python<'_>,
     n: usize,
-    triplets: Vec<(usize, usize, f64)>,
+    triplets: &[u8],
+    num_triplets: usize,
     threshold: Option<f64>,
     modulus: u32,
     scales: Option<Vec<f64>>,
     minimum_degrees: Option<Vec<usize>>,
 ) -> PyResult<PyBipersistence> {
     py.detach(|| {
-        let source = SparseDistanceMatrix::from_triplets(n, &triplets).map_err(to_error)?;
+        let source = sparse_graph(n, triplets, num_triplets).map_err(to_error)?;
         let declared_threshold = scales.as_ref().and_then(|values| values.last().copied());
         let params = DegreeRipsParams {
             max_homology_dimension: 1,
@@ -321,13 +364,30 @@ fn degree_rips_bipersistence(
 
 /// Decode and verify `HOLOSBP` bytes without rebuilding a Python module.
 #[pyfunction]
-fn load_bipersistence_artifact(
-    py: Python<'_>,
-    bytes: Vec<u8>,
-) -> PyResult<PyBipersistenceArtifact> {
+fn load_bipersistence_artifact(py: Python<'_>, bytes: &[u8]) -> PyResult<PyBipersistenceArtifact> {
     py.detach(|| {
         let limits = BipersistenceArtifactLimits::default();
-        let artifact = BipersistenceArtifact::decode(&bytes, limits).map_err(to_error)?;
-        Ok(PyBipersistenceArtifact { artifact, limits })
+        let (artifact, families) =
+            BipersistenceArtifact::decode_with_families(bytes, limits).map_err(to_error)?;
+        Ok(PyBipersistenceArtifact {
+            artifact,
+            families,
+            limits,
+        })
+    })
+}
+
+/// Verify `HOLOSBP` bytes and keep the module for new queries.
+#[pyfunction]
+fn reopen_bipersistence_artifact(py: Python<'_>, bytes: &[u8]) -> PyResult<PyBipersistence> {
+    py.detach(|| {
+        let limits = BipersistenceArtifactLimits::default();
+        let (artifact, module) =
+            BipersistenceArtifact::decode_with_module(bytes, limits).map_err(to_error)?;
+        Ok(PyBipersistence {
+            module,
+            artifact,
+            limits,
+        })
     })
 }

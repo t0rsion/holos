@@ -1,10 +1,49 @@
-use crate::certificate::{CertificateError, CertificateLimits, ReductionCertificate};
+use crate::certificate::{CertificateError, CertificateLimits, build_cycle_witness};
+use crate::distances::Distances;
 use crate::field::is_prime;
-use crate::{RipsParams, SparseDistanceMatrix, rips_persistence_with_classes_sparse};
+use crate::{
+    CriticalPair, Diagram, ExplainedDiagram, PersistentClass, RipsParams, SparseDistanceMatrix,
+    rips_persistence_with_classes_sparse,
+};
 
 use super::model::{PersistenceCycleTerm, PersistenceTriangleTerm, PersistentClassArtifact};
 
 impl PersistentClassArtifact {
+    /// Check the H1 proof parameters before constructing a graph.
+    ///
+    /// The threshold may be positive infinity. Zero must have a positive sign.
+    /// Use [`Self::check_source_size`] to check the graph counts separately.
+    pub fn check_parameters(
+        params: &RipsParams,
+        limits: CertificateLimits,
+    ) -> Result<(), CertificateError> {
+        if params.max_dim < 1 {
+            return Err(certificate_error(
+                "persistent H1 classes require max_dim of at least 1",
+            ));
+        }
+        if params.collapse_edges {
+            return Err(certificate_error(
+                "persistent class artifacts do not accept edge collapse",
+            ));
+        }
+        if limits.max_dimension < 1 {
+            return Err(certificate_error(
+                "persistent H1 artifacts require a dimension limit of at least 1",
+            ));
+        }
+        if limits.max_bars == 0 {
+            return Err(certificate_error("persistent class bar exceeds its limit"));
+        }
+        if limits.max_terms < 2 {
+            return Err(certificate_error(
+                "persistent class cycle and cocycle exceed the term limit",
+            ));
+        }
+        validate_modulus(params.modulus)?;
+        validate_threshold(params.threshold)
+    }
+
     /// Build an artifact for one H1 class-space and basis position.
     ///
     /// `space_index` addresses the interval-ordered class spaces returned by
@@ -20,37 +59,114 @@ impl PersistentClassArtifact {
         limits: CertificateLimits,
     ) -> Result<Self, CertificateError> {
         preflight(input, params, limits)?;
-        let mut class_params = params.clone();
-        class_params.max_dim = 1;
-        let explained = rips_persistence_with_classes_sparse(input, &class_params)
-            .map_err(|error| certificate_error(error.to_string()))?;
-        let space = explained.spaces.get(space_index).ok_or_else(|| {
+        let ExplainedDiagram { diagram, spaces } = class_profile(input, params)?;
+        let space_count = spaces.len();
+        let space = spaces.into_iter().nth(space_index).ok_or_else(|| {
             certificate_error(format!(
-                "persistent class space {space_index} is out of range"
+                "persistent class space {space_index} is out of range. {}",
+                selection_hint(space_count),
             ))
         })?;
-        let class = space.basis.get(basis_index).ok_or_else(|| {
+        let basis_count = space.basis.len();
+        let class = space.basis.into_iter().nth(basis_index).ok_or_else(|| {
             certificate_error(format!(
-                "persistent class basis index {basis_index} is out of range"
+                "basis index {basis_index} is out of range for space {space_index}. {}",
+                selection_hint(basis_count),
             ))
         })?;
-        if space.critical_pairs.len() != space.basis.len() {
-            return Err(certificate_error(
-                "persistent class space has an incomplete critical-pair list",
-            ));
-        }
+        check_pair_count(&space.critical_pairs, basis_count)?;
         class
             .validate_provenance(input)
             .map_err(|error| certificate_error(error.to_string()))?;
-        let mut reduction_params = RipsParams::new(1).with_modulus(params.modulus);
-        reduction_params.threshold = params.threshold;
-        let witness = ReductionCertificate::build_cycle_witness(
+        Self::build_witness(
             input,
-            &reduction_params,
+            params,
+            &diagram,
             &space.critical_pairs,
-            &class.cocycle,
+            class,
             limits,
-        )?;
+        )
+    }
+
+    /// Build an artifact for a canonical H1 class from a scalar Rips computation.
+    ///
+    /// The record must use `params.modulus` and have valid provenance on the
+    /// active graph at its representative scale. The H1 reduction from
+    /// [`Self::build`] must reproduce the exact record at `group_id` and
+    /// `basis_index`. The artifact binds every edge in `input`, including
+    /// edges above the threshold. For a dense record produced at the default
+    /// cutoff, set `params.threshold` to the enclosing radius. With `None`,
+    /// replay uses every listed edge.
+    ///
+    /// When a dense producer clips the graph at the threshold, an essential
+    /// record uses the last retained edge weight.
+    /// Replay uses that weight only if it gives the same active graph.
+    pub fn build_for_class(
+        input: &SparseDistanceMatrix,
+        params: &RipsParams,
+        record: &PersistentClass,
+        limits: CertificateLimits,
+    ) -> Result<Self, CertificateError> {
+        Self::build_selected(input, params, record, None, limits)
+    }
+
+    pub(crate) fn build_selected(
+        input: &SparseDistanceMatrix,
+        params: &RipsParams,
+        record: &PersistentClass,
+        space_index: Option<usize>,
+        limits: CertificateLimits,
+    ) -> Result<Self, CertificateError> {
+        preflight(input, params, limits)?;
+        if record.cocycle.modulus != params.modulus {
+            return Err(certificate_error(format!(
+                "selected class uses modulus {}, but the requested modulus is {}",
+                record.cocycle.modulus, params.modulus
+            )));
+        }
+        record
+            .validate_provenance(input)
+            .map_err(|error| certificate_error(error.to_string()))?;
+        let mut replay = params.clone();
+        replay.threshold = replay_threshold(input, params.threshold, record);
+        let ExplainedDiagram { diagram, spaces } = class_profile(input, &replay)?;
+        let space = match space_index {
+            Some(index) => spaces
+                .into_iter()
+                .nth(index)
+                .filter(|space| space.id == record.group_id),
+            None => spaces.into_iter().find(|space| space.id == record.group_id),
+        }
+        .ok_or_else(|| {
+            certificate_error("persistent class group is absent for this input and threshold")
+        })?;
+        let basis_count = space.basis.len();
+        let class = space
+            .basis
+            .into_iter()
+            .nth(record.basis_index)
+            .filter(|class| class == record)
+            .ok_or_else(|| certificate_error("record differs from the input's canonical class"))?;
+        check_pair_count(&space.critical_pairs, basis_count)?;
+        Self::build_witness(
+            input,
+            &replay,
+            &diagram,
+            &space.critical_pairs,
+            class,
+            limits,
+        )
+    }
+
+    fn build_witness(
+        input: &SparseDistanceMatrix,
+        params: &RipsParams,
+        diagram: &Diagram,
+        pairs: &[CriticalPair],
+        class: PersistentClass,
+        limits: CertificateLimits,
+    ) -> Result<Self, CertificateError> {
+        let witness = build_cycle_witness(input, params, diagram, pairs, &class.cocycle, limits)?;
         let mut cycle: Vec<_> = witness
             .cycle
             .into_iter()
@@ -69,7 +185,7 @@ impl PersistentClassArtifact {
         let artifact = Self {
             source: input.clone(),
             threshold: params.threshold,
-            class: class.clone(),
+            class,
             critical_pair: witness.pair,
             cycle,
             bounding_chain,
@@ -79,71 +195,90 @@ impl PersistentClassArtifact {
     }
 }
 
+fn replay_threshold(
+    input: &SparseDistanceMatrix,
+    threshold: Option<f64>,
+    record: &PersistentClass,
+) -> Option<f64> {
+    let cutoff = threshold?;
+    let scale = record.cocycle.scale;
+    if !record.interval.is_essential() || cutoff >= input.max_distance() || scale >= cutoff {
+        return threshold;
+    }
+    // Clipping before reduction can move the scale to the last active edge.
+    // A different active set must still fail the canonical record comparison.
+    let last = input
+        .edges()
+        .map(|(_, _, d)| d)
+        .filter(|&d| d <= cutoff)
+        .fold(0.0, f64::max);
+    if scale == last { Some(last) } else { threshold }
+}
+
+fn class_profile(
+    input: &SparseDistanceMatrix,
+    params: &RipsParams,
+) -> Result<ExplainedDiagram, CertificateError> {
+    let mut class_params = params.clone();
+    class_params.max_dim = 1;
+    let explained = rips_persistence_with_classes_sparse(input, &class_params)
+        .map_err(|error| certificate_error(error.to_string()))?;
+    if explained.spaces.is_empty() {
+        return Err(certificate_error(
+            "no H1 class is available for this input, threshold, and modulus",
+        ));
+    }
+    Ok(explained)
+}
+
+fn check_pair_count(pairs: &[CriticalPair], basis_count: usize) -> Result<(), CertificateError> {
+    if pairs.len() != basis_count {
+        return Err(certificate_error(
+            "persistent class space has an incomplete critical-pair list",
+        ));
+    }
+    Ok(())
+}
+
+fn selection_hint(count: usize) -> String {
+    match count {
+        0 => "No index is available".into(),
+        1 => "The only valid index is 0".into(),
+        _ => format!("Choose an index from 0 to {}", count - 1),
+    }
+}
+
 fn preflight(
     input: &SparseDistanceMatrix,
     params: &RipsParams,
     limits: CertificateLimits,
 ) -> Result<(), CertificateError> {
-    validate_parameters(params, limits)?;
-    validate_source_limits(input, limits)?;
-    validate_modulus(params.modulus)?;
-    validate_threshold(params.threshold)?;
-    let minimum = minimum_bytes(input.num_edges(), params.threshold.is_some())?;
-    if minimum > limits.max_bytes {
-        return Err(certificate_error(
-            "persistent class artifact exceeds its byte limit",
-        ));
-    }
+    PersistentClassArtifact::check_parameters(params, limits)?;
+    PersistentClassArtifact::check_source_size(
+        input.len(),
+        input.num_edges(),
+        params.threshold.is_some(),
+        limits,
+    )?;
     let threshold = params.threshold.unwrap_or(f64::INFINITY);
     count_triangles(input, threshold, limits.max_triangles)?;
     Ok(())
 }
 
-fn validate_parameters(
-    params: &RipsParams,
+pub(super) fn validate_source_limits(
+    vertices: usize,
+    edges: usize,
     limits: CertificateLimits,
 ) -> Result<(), CertificateError> {
-    if params.max_dim < 1 {
-        return Err(certificate_error(
-            "persistent H1 classes require max_dim of at least 1",
-        ));
-    }
-    if params.collapse_edges {
-        return Err(certificate_error(
-            "persistent class artifacts do not accept edge collapse",
-        ));
-    }
-    if limits.max_dimension < 1 {
-        return Err(certificate_error(
-            "persistent H1 artifacts require a dimension limit of at least 1",
-        ));
-    }
-    if limits.max_bars == 0 {
-        return Err(certificate_error("persistent class bar exceeds its limit"));
-    }
-    if limits.max_terms < 2 {
-        return Err(certificate_error(
-            "persistent class cycle and cocycle exceed the term limit",
-        ));
-    }
-    Ok(())
-}
-
-fn validate_source_limits(
-    input: &SparseDistanceMatrix,
-    limits: CertificateLimits,
-) -> Result<(), CertificateError> {
-    if input.len() > limits.max_vertices {
+    if vertices > limits.max_vertices {
         return Err(certificate_error(format!(
-            "{} source vertices exceed the limit {}",
-            input.len(),
+            "{vertices} source vertices exceed the limit {}",
             limits.max_vertices
         )));
     }
-    if input.num_edges() > limits.max_edges {
+    if edges > limits.max_edges {
         return Err(certificate_error(format!(
-            "{} source edges exceed the limit {}",
-            input.num_edges(),
+            "{edges} source edges exceed the limit {}",
             limits.max_edges
         )));
     }
@@ -155,48 +290,16 @@ pub(super) fn count_triangles(
     threshold: f64,
     maximum: usize,
 ) -> Result<usize, CertificateError> {
-    let upper = filtered_upper_neighbors(input, threshold);
+    let edges = input
+        .edges()
+        .filter(|&(_, _, value)| value <= threshold)
+        .map(|(u, v, _)| (u, v));
+    let upper = crate::distances::upper_neighbors(input.len(), edges);
     let mut total = 0usize;
-    for u in 0..upper.len() {
-        for &v in &upper[u] {
-            let left = upper[u].partition_point(|&w| w <= v);
-            let right = upper[v].partition_point(|&w| w <= v);
-            count_common_neighbors(&upper[u][left..], &upper[v][right..], maximum, &mut total)?;
-        }
+    for _ in crate::distances::triangles(&upper) {
+        add_triangle(&mut total, maximum)?;
     }
     Ok(total)
-}
-
-fn filtered_upper_neighbors(input: &SparseDistanceMatrix, threshold: f64) -> Vec<Vec<usize>> {
-    let mut upper = vec![Vec::new(); input.len()];
-    for (u, v, value) in input.edges() {
-        if value <= threshold {
-            upper[u].push(v);
-        }
-    }
-    upper
-}
-
-fn count_common_neighbors(
-    left: &[usize],
-    right: &[usize],
-    maximum: usize,
-    total: &mut usize,
-) -> Result<(), CertificateError> {
-    let mut left_index = 0;
-    let mut right_index = 0;
-    while left_index < left.len() && right_index < right.len() {
-        match left[left_index].cmp(&right[right_index]) {
-            std::cmp::Ordering::Less => left_index += 1,
-            std::cmp::Ordering::Greater => right_index += 1,
-            std::cmp::Ordering::Equal => {
-                add_triangle(total, maximum)?;
-                left_index += 1;
-                right_index += 1;
-            }
-        }
-    }
-    Ok(())
 }
 
 fn add_triangle(total: &mut usize, maximum: usize) -> Result<(), CertificateError> {
@@ -229,28 +332,6 @@ fn validate_threshold(threshold: Option<f64>) -> Result<(), CertificateError> {
         ));
     }
     Ok(())
-}
-
-fn minimum_bytes(edges: usize, has_threshold: bool) -> Result<usize, CertificateError> {
-    let fixed = 8usize
-        .checked_add(2)
-        .and_then(|value| value.checked_add(1))
-        .and_then(|value| value.checked_add(4))
-        .and_then(|value| value.checked_add(8 + 8))
-        .and_then(|value| value.checked_add(if has_threshold { 9 } else { 1 }))
-        .and_then(|value| value.checked_add(32 + 32 + 8 + 8 + 8 + 8))
-        .and_then(|value| value.checked_add(8 + 20))
-        .and_then(|value| value.checked_add(16 + 1))
-        .and_then(|value| value.checked_add(8 + 20))
-        .and_then(|value| value.checked_add(8))
-        .and_then(|value| value.checked_add(32))
-        .ok_or_else(|| certificate_error("persistent class artifact byte count overflows"))?;
-    let source = edges
-        .checked_mul(24)
-        .ok_or_else(|| certificate_error("persistent class artifact byte count overflows"))?;
-    fixed
-        .checked_add(source)
-        .ok_or_else(|| certificate_error("persistent class artifact byte count overflows"))
 }
 
 fn certificate_error(message: impl Into<String>) -> CertificateError {

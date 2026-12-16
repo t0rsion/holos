@@ -1,19 +1,18 @@
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
 //! Python bindings for holos-tda.
 
-mod atlas;
+mod batch;
 mod bipersistence;
 mod circular;
 mod common;
-mod coverage;
-mod index;
+mod edge_pairs;
 mod persistence;
 mod persistent;
-mod point;
-mod program;
 mod proof;
-mod proof_checks;
 mod registration;
-mod synthesis;
+mod sensitivity;
 mod topology;
 
 use pyo3::prelude::*;

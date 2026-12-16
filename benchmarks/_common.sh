@@ -62,19 +62,27 @@ median_iqr() {
     '
 }
 
-# measure_repeat OUT ERR REPS CMD... : one warm-up run, then REPS timed runs.
+# measure_repeat OUT ERR REPS REFERENCE CMD... checks the warm-up and every
+# timed diagram. An empty REFERENCE uses the warm-up output as the reference.
 # Prints "median_s=<s> iqr_s=<s> q1_s=<s> q3_s=<s> min_s=<s> max_s=<s>
 # max_rss_kb=<kb> runs=<n>". Peak RSS is the largest of the timed runs. OUT
 # and ERR hold the last run's output. A run that exits nonzero returns 1 and
 # prints nothing, so a caller that guards the call sees the failure even
 # where errexit is suspended.
 measure_repeat() {
-    local out="$1" err="$2" reps="$3"
-    shift 3
-    measure_err "$out" "$err" "$@" >/dev/null || return 1
+    local out="$1" err="$2" reps="$3" reference="$4"
+    shift 4
     local walls=() rss_peak=0 line wall rss r
-    for ((r = 0; r < reps; r++)); do
+    for ((r = 0; r <= reps; r++)); do
         line="$(measure_err "$out" "$err" "$@")" || return 1
+        if [[ -z "$reference" ]]; then
+            reference="$out.warm"
+            cp "$out" "$reference" || return 1
+        elif ! cmp -s "$reference" "$out" && [[ "$(compare_diagrams "$reference" "$out")" != yes ]]; then
+            echo "diagram mismatch on run $r (warm-up is 0)" >>"$err"
+            return 1
+        fi
+        if ((r == 0)); then continue; fi
         wall="${line#wall_s=}"
         wall="${wall%% *}"
         rss="${line##*max_rss_kb=}"
@@ -163,7 +171,7 @@ def close(x, y):
     return x == y or abs(x - y) <= tol
 
 
-ok = True
+ok = bool(a.get(0) and b.get(0))
 for dim in sorted(set(a) | set(b)):
     u, v = sorted(a.get(dim, [])), sorted(b.get(dim, []))
     if len(u) != len(v):
@@ -189,8 +197,11 @@ EOF
 # carry no absolute path.
 build_holos() {
     $CARGO build --release -p holos-tda --manifest-path "$ROOT/Cargo.toml" >&2
-    HOLOS_BIN="$ROOT/target/release/holos"
+    HOLOS_BIN="${CARGO_TARGET_DIR:-$ROOT/target}/release/holos"
     HOLOS_BIN_DISPLAY="target/release/holos"
+    if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+        HOLOS_BIN_DISPLAY='$CARGO_TARGET_DIR/release/holos'
+    fi
     BUILD_CMD_DISPLAY="$CARGO build --release -p holos-tda"
 }
 

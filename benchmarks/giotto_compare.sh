@@ -135,20 +135,28 @@ print(f"wall_s={wall:.3f}")
 EOF
 }
 
-ANY_MISMATCH=0
+ANY_INVALID=0
+void_row() {
+    ANY_INVALID=1
+    echo "== $1 VOID" >>"$RESULTS"
+    echo "TIMING_VOID: command failed or diagrams differ" >>"$RESULTS"
+    echo "| $2 | VOID |" >>"$RESULTS_MD"
+    echo "$1 VOID: command failed or diagrams differ" >&2
+}
+
 for t in "${THREAD_LIST[@]}"; do
     holos_out="$DATA/giotto_holos_${N}_t${t}.out"
     giotto_out="$DATA/giotto_gph_${N}_t${t}.out"
 
-    holos_stats="$(measure "$holos_out" "$HOLOS_BIN" "$lower" \
-        --format lower-distance --dim "$MAXDIM" --threshold "$THRESHOLD" --threads "$t")"
+    if ! holos_stats="$(measure "$holos_out" "$HOLOS_BIN" "$lower" \
+        --format lower-distance --dim "$MAXDIM" --threshold "$THRESHOLD" --threads "$t")" ||
+        ! giotto_stats="$(run_giotto "$t" "$giotto_out")" ||
+        ! match="$(compare_diagrams "$holos_out" "$giotto_out")" || [[ "$match" != yes ]]; then
+        void_row "threads=$t" "$t | n/a | n/a"
+        continue
+    fi
     holos_wall="${holos_stats#wall_s=}"; holos_wall="${holos_wall%% *}"
-
-    giotto_stats="$(run_giotto "$t" "$giotto_out")"
     giotto_wall="${giotto_stats#wall_s=}"
-
-    match="$(compare_diagrams "$holos_out" "$giotto_out")"
-    [[ "$match" != yes ]] && ANY_MISMATCH=1
 
     {
         echo "== threads=$t"
@@ -209,10 +217,17 @@ def once():
     return time.monotonic() - start, res
 
 
+def diagrams(result):
+    return [sorted(map(tuple, bars)) for bars in result["dgms"]]
+
+
 _, res = once()
+reference = diagrams(res)
 walls = []
-for _ in range(reps):
+for run in range(reps):
     wall, res = once()
+    if diagrams(res) != reference:
+        raise SystemExit(f"giotto-ph diagram changed on repetition {run + 1}")
     walls.append(wall)
 
 with open(out, "w") as f:
@@ -316,19 +331,17 @@ run_arm() {
         cmd+=(--collapse-edges)
     fi
 
-    local holos_stats gph_stats
-    holos_stats="$(measure_repeat "$holos_out" "$holos_err" "$REPS" "${cmd[@]}")"
-    gph_stats="$(run_gph "$file" "$GRAPH_N" "$GRAPH_THRESHOLD" "$COLLAPSE_THREADS" "$gph_collapse" "$gph_out")"
+    local holos_stats gph_stats match
+    if ! holos_stats="$(measure_repeat "$holos_out" "$holos_err" "$REPS" "" "${cmd[@]}")" ||
+        ! gph_stats="$(run_gph "$file" "$GRAPH_N" "$GRAPH_THRESHOLD" "$COLLAPSE_THREADS" "$gph_collapse" "$gph_out")" ||
+        ! match="$(compare_diagrams "$holos_out" "$gph_out")" || [[ "$match" != yes ]]; then
+        void_row "arm $label" "$label | $edges_in | $holos_collapse | $gph_collapse | n/a | n/a | n/a | n/a | n/a | n/a"
+        return
+    fi
 
     local holos_edges_out="n/a"
     if [[ "$holos_collapse" == on ]]; then
         holos_edges_out="$(grep -m1 '^collapse:' "$holos_err" | awk '{print $3}' || echo n/a)"
-    fi
-
-    local match
-    match="$(compare_diagrams "$holos_out" "$gph_out")"
-    if [[ "$match" != yes ]]; then
-        ANY_MISMATCH=1
     fi
 
     {
@@ -390,7 +403,7 @@ fi
 
 echo "Results written to $RESULTS and $RESULTS_MD." >&2
 
-if [[ "$ANY_MISMATCH" -ne 0 ]]; then
-    echo "FAILURE: holos and giotto-ph diagrams disagree somewhere; timings void." >&2
+if [[ "$ANY_INVALID" -ne 0 ]]; then
+    echo "At least one timing is void. See the log for affected rows." >&2
     exit 1
 fi

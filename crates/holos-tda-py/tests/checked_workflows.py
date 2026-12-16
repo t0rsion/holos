@@ -6,7 +6,10 @@ import subprocess
 import tempfile
 
 import holos_tda
-from holos_tda.bipersistence import degree_rips_bipersistence
+from holos_tda.bipersistence import (
+    degree_rips_bipersistence,
+    reopen_bipersistence_artifact,
+)
 
 
 def run():
@@ -17,15 +20,6 @@ def run():
         (2, 3, 1.0),
         (0, 3, 1.0),
     ]
-    weighted = [
-        (0, 1, 1.0),
-        (0, 2, 2.0),
-        (0, 3, 1.1),
-        (1, 2, 1.2),
-        (1, 3, 2.1),
-        (2, 3, 1.3),
-    ]
-    shifted = [(u, v, value + 0.01) for u, v, value in weighted]
 
     with tempfile.TemporaryDirectory(prefix="holos-checked-") as directory:
         root = Path(directory)
@@ -54,33 +48,21 @@ def run():
         module.record_rectangle((0, 0), (0, 1))
         module.record_class_atlas((0, 0), [(0, 1)])
         module.record_circular_family((0, 0), [(0, 1)])
-        _write(root / "module.hbp", module.artifact)
-        _check(checker, root / "module.hbp")
+        saved = root / "module.hbp"
+        _write(saved, module.artifact)
+        _check(checker, saved)
 
-        program = holos_tda.compile_sparse_program(5, weighted, modulus=3)
-        _write(root / "program.hsp", program.artifact)
-        graph = root / "source.graph"
-        graph.write_text(_graph_text(weighted, 5), encoding="utf-8")
-        assert graph.read_text(encoding="utf-8").splitlines()[0] == "5"
-        _check(checker, root / "program.hsp", graph)
+        reopened = reopen_bipersistence_artifact(saved.read_bytes())
+        reopened.record_region([(0, 0), (0, 1)])
+        _write(root / "extended.hbp", reopened.artifact)
+        _check(checker, root / "extended.hbp")
 
-        wrong_graph = root / "wrong.graph"
-        wrong_graph.write_text(_graph_text(shifted, 5), encoding="utf-8")
-        result = _run(checker, root / "program.hsp", wrong_graph)
-        assert result.returncode != 0, "the checker accepted a mismatched source graph"
-
-        omitted_count = root / "omitted-count.graph"
-        omitted_count.write_text(
-            _graph_text(weighted, 5, include_vertex_count=False), encoding="utf-8"
-        )
-        result = _run(checker, root / "program.hsp", omitted_count)
-        assert result.returncode != 0, "the checker accepted an inferred vertex count"
-
-        trace = holos_tda.compile_sparse_program_trace(
-            5, weighted, [shifted], modulus=3
-        )
-        _write(root / "trace.hst", trace)
-        _check(checker, root / "trace.hst")
+        simplices = [([v], 0.0) for v in range(3)]
+        simplices.extend(([u, v], 1.0) for u, v in ((0, 1), (0, 2), (1, 2)))
+        proof = holos_tda.compile_explicit_persistence(simplices, max_dim=1, modulus=3)
+        path = root / "triangle-boundary.hexp"
+        _write(path, proof["artifact"])
+        _check(checker, path)
 
 
 def _checker_path():
@@ -93,27 +75,21 @@ def _checker_path():
     return checker
 
 
-def _graph_text(triplets, vertex_count, include_vertex_count=True):
-    rows = [str(vertex_count)] if include_vertex_count else []
-    rows.extend(f"{u} {v} {value}" for u, v, value in triplets)
-    return "\n".join(rows) + "\n"
-
-
 def _write(path, data):
     path.write_bytes(bytes(data))
 
 
-def _check(checker, artifact, *extra):
-    result = _run(checker, artifact, *extra)
+def _check(checker, artifact):
+    result = _run(checker, artifact)
     if result.returncode:
         raise AssertionError(
             f"{checker} rejected {artifact.name}:\n{result.stdout}\n{result.stderr}"
         )
 
 
-def _run(checker, artifact, *extra):
+def _run(checker, artifact):
     return subprocess.run(
-        [os.fspath(checker), os.fspath(artifact), *(os.fspath(path) for path in extra)],
+        [os.fspath(checker), os.fspath(artifact)],
         check=False,
         capture_output=True,
         text=True,

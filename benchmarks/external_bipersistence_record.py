@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 from argparse import Namespace
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -18,14 +19,25 @@ def combine_record(
 ) -> dict[str, Any]:
     """Join Holos and external results while preserving unavailable states."""
 
-    external_cases = {case["name"]: case for case in external.get("cases", [])}
+    external_rows = external.get("cases", [])
+    holos_names = Counter(case["name"] for case in holos_cases)
+    external_names = Counter(case["name"] for case in external_rows)
+    external_cases = {case["name"]: case for case in external_rows}
+
     comparisons = []
     for holos_case in holos_cases:
-        external_case = external_cases.get(holos_case["name"])
+        name = holos_case["name"]
+        if holos_names[name] > 1 or external_names[name] > 1:
+            comparisons.append({
+                "name": name, "holos_ranks": holos_case["ranks"],
+                "status": "mismatch", "reason": "case name was repeated",
+            })
+            continue
+        external_case = external_cases.get(name)
         if external_case is None:
             comparisons.append(
                 {
-                    "name": holos_case["name"],
+                    "name": name,
                     "holos_ranks": holos_case["ranks"],
                     "status": "unavailable",
                     "reason": external.get("reason", "external case was omitted"),
@@ -37,7 +49,7 @@ def combine_record(
         gudhi_ranks = external_case["gudhi_slice_ranks"]
         comparisons.append(
             {
-                "name": holos_case["name"],
+                "name": name,
                 "holos_ranks": holos_ranks,
                 "multipers_hilbert_ranks": multipers_ranks,
                 "gudhi_slice_ranks": gudhi_ranks,
@@ -48,14 +60,7 @@ def combine_record(
                 else "mismatch",
             }
         )
-    if external["status"] in {"unavailable", "error"}:
-        status = "unavailable"
-    elif external["status"] == "mismatch" or any(
-        case["status"] == "mismatch" for case in comparisons
-    ):
-        status = "mismatch"
-    else:
-        status = "pass"
+    status = _combined_status(external.get("status"), comparisons, external_names - holos_names)
     return {
         "status": status,
         "generated_at": dt.datetime.now(dt.timezone.utc)
@@ -83,6 +88,19 @@ def combine_record(
             ),
         ],
     }
+
+
+def _combined_status(
+    external_status: str | None,
+    comparisons: Sequence[Mapping[str, Any]],
+    unexpected: Counter[str],
+) -> str:
+    if external_status in {"unavailable", "error"}:
+        return "unavailable"
+    statuses = {case["status"] for case in comparisons}
+    if external_status != "pass" or unexpected or "mismatch" in statuses:
+        return "mismatch"
+    return "pass" if statuses == {"pass"} else "unavailable"
 
 
 def error_record(
@@ -119,6 +137,8 @@ def report_ranks(report: Mapping[str, Any], case: Mapping[str, Any]) -> list[int
         key = (int(node["scale_index"]), int(node["density_index"]))
         if key not in expected:
             raise ValueError(f"Holos report contains an unexpected node {key}")
+        if expected[key] is not None:
+            raise ValueError(f"Holos report contains a duplicate node {key}")
         expected[key] = int(node["rank"])
     if any(value is None for value in expected.values()):
         raise ValueError(f"Holos report omitted a node for {case['name']}")

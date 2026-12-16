@@ -1,30 +1,35 @@
 use std::collections::BTreeMap;
 
 use crate::ProofError;
-use crate::circular::{
-    check_integer_triangle_closure, check_reduction, component_roots, integral_divisibility,
-    relative_residual,
-};
+use crate::circular::{check_integer_triangle_closure, check_reduction, verify_harmonic_claim};
 use crate::cohomology::Edge;
 use crate::persistent_class::VerifiedPersistentClass;
 
 use super::model::{DecodedPersistentCoordinate, VerifiedPersistentCoordinate};
 
 pub(super) fn verify_decoded(
-    claim: DecodedPersistentCoordinate,
+    claim: DecodedPersistentCoordinate<'_>,
     class: VerifiedPersistentClass,
 ) -> Result<VerifiedPersistentCoordinate, ProofError> {
     let (modulus, scale) = validate_header(&claim, &class)?;
     let source = source_terms(&class);
     let active = active_edges(&class, scale);
     let integral = checked_integral(&claim, &active)?;
-    verify_lift(&class, &claim, &active, &source, &integral, modulus)?;
-    let relative_residual = verify_potential(&class, &claim, &active, &integral)?;
-    Ok(claim.into_verified(class, active.len(), relative_residual))
+    check_integer_triangle_closure(class.vertex_count(), &active, &integral)?;
+    check_reduction(&active, &source, &integral, claim.field_multiplier, modulus)?;
+    let checked = verify_harmonic_claim(
+        "persistent-coordinate",
+        &active,
+        &integral,
+        claim.divisibility,
+        &claim.potential,
+        claim.tolerance,
+    )?;
+    Ok(claim.into_verified(class, active.len(), checked))
 }
 
 fn validate_header(
-    claim: &DecodedPersistentCoordinate,
+    claim: &DecodedPersistentCoordinate<'_>,
     class: &VerifiedPersistentClass,
 ) -> Result<(u32, f64), ProofError> {
     let modulus = class.modulus();
@@ -70,7 +75,7 @@ fn active_edges(class: &VerifiedPersistentClass, scale: f64) -> Vec<Edge> {
 }
 
 fn checked_integral(
-    claim: &DecodedPersistentCoordinate,
+    claim: &DecodedPersistentCoordinate<'_>,
     active: &[Edge],
 ) -> Result<BTreeMap<Edge, i64>, ProofError> {
     if claim
@@ -83,48 +88,4 @@ fn checked_integral(
         ));
     }
     Ok(claim.integral.iter().copied().collect())
-}
-
-fn verify_lift(
-    class: &VerifiedPersistentClass,
-    claim: &DecodedPersistentCoordinate,
-    active: &[Edge],
-    source: &[(Edge, u32)],
-    integral: &BTreeMap<Edge, i64>,
-    modulus: u32,
-) -> Result<(), ProofError> {
-    check_integer_triangle_closure(class.vertex_count(), active, integral)?;
-    check_reduction(active, source, integral, claim.field_multiplier, modulus)?;
-    let divisibility = integral_divisibility(class.vertex_count(), active, integral)?;
-    if divisibility != claim.divisibility {
-        return Err(ProofError::new(
-            "persistent-coordinate integral divisibility is wrong",
-        ));
-    }
-    Ok(())
-}
-
-fn verify_potential(
-    class: &VerifiedPersistentClass,
-    claim: &DecodedPersistentCoordinate,
-    active: &[Edge],
-    integral: &BTreeMap<Edge, i64>,
-) -> Result<f64, ProofError> {
-    let roots = component_roots(class.vertex_count(), active);
-    if roots
-        .iter()
-        .any(|&root| claim.potential[root].to_bits() != 0)
-    {
-        return Err(ProofError::new(
-            "persistent-coordinate potential does not use the canonical component gauge",
-        ));
-    }
-    let relative_residual = relative_residual(active, integral, &claim.potential, &roots)?;
-    if relative_residual > claim.tolerance {
-        return Err(ProofError::new(format!(
-            "persistent-coordinate relative residual {relative_residual} exceeds {}",
-            claim.tolerance
-        )));
-    }
-    Ok(relative_residual)
 }

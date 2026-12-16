@@ -29,15 +29,69 @@ def run():
 
 
 def _check_circular_rows(cyc, distance_sq):
-    circular = holos_tda.circular_sparse(
-        4, cyc, [(0, 1, 1)], scale=1.0, modulus=47)
+    terms = [(0, 1, 1)]
+    circular = holos_tda.circular_sparse(4, cyc, terms, scale=1.0, modulus=47)
     assert circular["artifact"].startswith(b"HOLOSCC\0")
     assert len(circular["coordinate"]["phase"]) == 4
     assert circular["coordinate"]["divisibility"] == 1
     assert circular["coordinate"]["relative_residual"] <= 1e-10
     from_matrix = holos_tda.circular_coordinates(
-        distance_sq, [(0, 1, 1)], scale=1.0, modulus=47)
+        distance_sq, terms, scale=1.0, modulus=47
+    )
     assert from_matrix["coordinate"]["phase"] == circular["coordinate"]["phase"]
+    _check_invalid_square_distances(
+        distance_sq,
+        lambda distances, other: holos_tda.circular_coordinates(
+            distances, terms, scale=1.0, modulus=47, other=other
+        ),
+    )
+    _check_cocycle_inputs(cyc, circular["coordinate"]["phase"])
+
+
+def _check_invalid_square_distances(distances, circular):
+    for row, col, value, message in (
+        (1, 0, 2.0, "symmetric"),
+        (0, 0, 2.0, "diagonal"),
+        (1, 0, math.nan, "NaN distance between vertices 0 and 1"),
+    ):
+        invalid = [values[:] for values in distances]
+        invalid[row][col] = value
+        if math.isnan(value):
+            invalid[col][row] = value
+        for source, other in ((invalid, None), (distances, invalid)):
+            try:
+                circular(source, other)
+            except ValueError as error:
+                assert message in str(error), error
+            else:
+                raise AssertionError(
+                    f"invalid distance at ({row}, {col}) was accepted"
+                )
+
+
+def _check_cocycle_inputs(cyc, expected_phase):
+    _reject_fractional_cocycle(cyc, [(0.5, 1, 1)])
+    _reject_fractional_cocycle(cyc, [(0, 1, 1.5)])
+    try:
+        import numpy as np
+    except ImportError:
+        return
+    terms = np.empty((1, 6), dtype=np.float64)[:, ::2]
+    terms[0] = (0, 1, 1)
+    assert not terms.flags["C_CONTIGUOUS"]
+    coordinate = holos_tda.circular_sparse(4, cyc, terms, scale=1.0, modulus=47)
+    assert coordinate["coordinate"]["phase"] == expected_phase
+    terms[0, 1] = 1.5
+    _reject_fractional_cocycle(cyc, terms)
+
+
+def _reject_fractional_cocycle(cyc, terms):
+    try:
+        holos_tda.circular_sparse(4, cyc, terms, scale=1.0, modulus=47)
+    except (TypeError, ValueError) as error:
+        assert "integer" in str(error), error
+    else:
+        raise AssertionError("fractional cocycle terms must be rejected")
 
 
 def _check_supplied_lift():
@@ -84,9 +138,19 @@ def _check_supplied_lift():
     _check_nonclosed_lift(graph, cocycle)
 
 
+def _reused_rows(rows):
+    buffer = []
+    for row in rows:
+        buffer[:] = row
+        yield buffer
+
+
 def _supplied_lift_results(graph, condensed, distances, points, cocycle, integral_lift):
     return (
         _supplied_sparse(graph, cocycle, integral_lift),
+        _supplied_sparse(
+            _reused_rows(graph), _reused_rows(cocycle), _reused_rows(integral_lift)
+        ),
         holos_tda.circular_condensed(
             condensed, cocycle, 1.0, modulus=2, integral_lift=integral_lift
         ),
@@ -273,8 +337,7 @@ def _check_point_class_record(classes):
 
 def _check_collapsed_point_classes(sq, bars, classes):
     collapsed_bars, collapsed_classes = holos_tda.rips_points_classes(
-        sq, max_dim=1, modulus=3, threads=2, collapse_edges=True,
-        collapse_schedule="rounds",
+        sq, max_dim=1, modulus=3, n_jobs=2, collapse_edges=True,
     )
     assert collapsed_bars == bars
     assert collapsed_classes == classes
@@ -348,3 +411,9 @@ def _check_point_class(sq, distance_sq):
     assert from_point_class["coordinate"]["phase"] == from_point_rows["coordinate"]["phase"]
     from_square_class = holos_tda.circular_coordinates_class(distance_sq, point_class)
     assert from_square_class["coordinate"]["phase"] == from_point_class["coordinate"]["phase"]
+    _check_invalid_square_distances(
+        distance_sq,
+        lambda distances, other: holos_tda.circular_coordinates_class(
+            distances, point_class, other=other
+        ),
+    )

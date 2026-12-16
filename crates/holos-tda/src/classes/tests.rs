@@ -1,3 +1,4 @@
+use super::canonical::{canonical_space_basis, recanonicalize_space};
 use super::*;
 
 use crate::{RipsParams, SparseDistanceMatrix};
@@ -104,11 +105,18 @@ fn random_graphs_return_one_valid_class_per_h1_interval() {
             let params = RipsParams::new(1).with_modulus(modulus).with_threshold(3.0);
             let explained = rips_persistence_with_classes_sparse(&matrix, &params)
                 .unwrap_or_else(|error| panic!("case {case}, modulus {modulus}: {error}"));
-            assert_eq!(
-                explained.diagram.in_dim(1).count(),
-                explained.class_count(),
+            assert!(
+                explained
+                    .classes()
+                    .map(|class| &class.interval)
+                    .eq(explained.diagram.in_dim(1)),
                 "case {case}, modulus {modulus}"
             );
+            for space in &explained.spaces {
+                let mut reference = space.clone();
+                recanonicalize_space(&matrix, &mut reference).unwrap();
+                assert_eq!(space, &reference, "case {case}, modulus {modulus}");
+            }
             for class in explained.classes() {
                 validate_h1_cocycle(&matrix, &class.cocycle).unwrap();
             }
@@ -153,22 +161,12 @@ fn collapse_lifts_and_atlases_verify_on_random_graphs() {
             for class in explained.classes() {
                 validate_h1_cocycle(&matrix, &class.cocycle).unwrap();
             }
-            let params = RipsParams::new(1)
-                .with_modulus(modulus)
-                .with_edge_collapse();
-            let artifact =
-                crate::AtlasArtifact::build(&matrix, &params, crate::CertificateLimits::default())
-                    .unwrap();
-            artifact
-                .verify(&matrix, crate::CertificateLimits::default())
-                .unwrap_or_else(|error| panic!("case {case}, modulus {modulus}: {error}"));
         }
     }
 }
 
-#[test]
-fn duplicate_intervals_form_one_class_space_with_a_canonical_basis() {
-    let matrix = SparseDistanceMatrix::from_triplets(
+fn joined_squares() -> SparseDistanceMatrix {
+    SparseDistanceMatrix::from_triplets(
         7,
         &[
             (0, 1, 1.0),
@@ -185,16 +183,72 @@ fn duplicate_intervals_form_one_class_space_with_a_canonical_basis() {
             (4, 6, 2.0),
         ],
     )
-    .unwrap();
+    .unwrap()
+}
+
+#[test]
+fn an_interval_cannot_split_into_bases_at_adjacent_scales() {
+    let matrix = joined_squares();
+    let mut raw = Vec::new();
+    let capture = crate::reduce::H1Capture {
+        classes: Some(&mut raw),
+        keep_pairs: false,
+    };
+    crate::solver::capture_h1(&matrix, &RipsParams::new(1), capture).unwrap();
+    assert_eq!(raw.len(), 2);
+    assert_eq!(raw[0].scale, raw[1].scale);
+    raw[1].scale = f64::from_bits(raw[0].scale.to_bits() - 1);
+    let error = canonical::canonical_spaces(&matrix, 2, raw).unwrap_err();
+    assert!(error.to_string().contains("share a field and scale"));
+}
+
+#[test]
+fn duplicate_intervals_form_one_class_space_with_a_canonical_basis() {
+    let matrix = joined_squares();
     let serial = rips_persistence_with_classes_sparse(&matrix, &RipsParams::new(1)).unwrap();
     let parallel =
         rips_persistence_with_classes_sparse(&matrix, &RipsParams::new(1).with_threads(4)).unwrap();
     assert_eq!(serial.spaces, parallel.spaces);
     assert_eq!(serial.spaces.len(), 1);
     assert_eq!(serial.spaces[0].basis.len(), 2);
+    let pairs = &serial.spaces[0].critical_pairs;
+    assert_eq!(pairs.len(), 2);
+    assert!(pairs[0].birth.vertices < pairs[1].birth.vertices);
     assert_eq!(serial.spaces[0].basis[0].group_id, serial.spaces[0].id);
     assert_eq!(serial.spaces[0].basis[1].group_id, serial.spaces[0].id);
     assert_ne!(serial.spaces[0].basis[0].id, serial.spaces[0].basis[1].id);
+}
+
+#[test]
+fn lift_rejects_malformed_critical_pairs_on_finite_bars() {
+    let collapsed = crate::collapse::collapse_sparse(&joined_squares(), None).unwrap();
+    let explained =
+        rips_persistence_with_classes_sparse(&collapsed.matrix, &RipsParams::new(1)).unwrap();
+    let pairs = &explained.spaces[0].critical_pairs;
+    let rejects = |death| {
+        let mut bad = explained.clone();
+        bad.spaces[0].critical_pairs[0].death = death;
+        assert!(lift_h1_classes(&collapsed, bad).is_err());
+    };
+    rejects(None);
+    rejects(pairs[1].death.clone());
+    let death = pairs[0].death.as_ref().unwrap();
+    for vertices in [vec![0, 1], vec![2, 1, 0], vec![0, 1, 6], vec![0, 1, 7]] {
+        let mut triangle = death.clone();
+        triangle.vertices = vertices;
+        rejects(Some(triangle));
+    }
+    let mut triangle = death.clone();
+    triangle.value = 3.0;
+    rejects(Some(triangle));
+    let (u, v, _) = collapsed
+        .matrix
+        .edges()
+        .find(|&(_, _, value)| value == death.value)
+        .unwrap();
+    let mut bad = explained.clone();
+    bad.spaces[0].critical_pairs[0].birth.vertices = vec![u, v];
+    assert!(lift_h1_classes(&collapsed, bad).is_err());
 }
 
 #[test]
@@ -236,42 +290,53 @@ fn class_space_basis_is_canonical_for_any_seed_order() {
 }
 
 #[test]
-fn every_collapse_schedule_lifts_classes_to_the_original_graph() {
+fn edge_collapse_lifts_classes_to_the_original_graph() {
     let matrix = square();
-    for schedule in [
-        crate::CollapseSchedule::Serial,
-        crate::CollapseSchedule::Ordered,
-        crate::CollapseSchedule::Rounds,
-        crate::CollapseSchedule::Adaptive,
-    ] {
-        for modulus in [2, 3, 5] {
-            let baseline = rips_persistence_with_classes_sparse(
-                &matrix,
-                &RipsParams::new(1).with_modulus(modulus),
-            )
-            .unwrap();
-            let mut params = RipsParams::new(1)
-                .with_modulus(modulus)
-                .with_threads(3)
-                .with_collapse_schedule(schedule);
-            if schedule == crate::CollapseSchedule::Adaptive {
-                params.adaptive_collapse = crate::collapse::AdaptiveCollapseParams::new(
-                    crate::collapse::CollapseObjective::H1,
-                );
-            }
-            let explained =
-                rips_persistence_with_classes_sparse(&matrix, &params).unwrap_or_else(|error| {
-                    panic!("schedule {schedule:?}, modulus {modulus}: {error}")
-                });
-            assert_eq!(explained.diagram.bars, baseline.diagram.bars);
-            assert_eq!(explained.class_count(), 1);
-            validate_h1_cocycle(&matrix, &explained.classes().next().unwrap().cocycle).unwrap();
-            assert_eq!(
-                explained.spaces, baseline.spaces,
-                "schedule {schedule:?}, modulus {modulus}"
-            );
-        }
+    for modulus in [2, 3, 5] {
+        let baseline = rips_persistence_with_classes_sparse(
+            &matrix,
+            &RipsParams::new(1).with_modulus(modulus),
+        )
+        .unwrap();
+        let params = RipsParams::new(1)
+            .with_modulus(modulus)
+            .with_threads(3)
+            .with_edge_collapse();
+        let explained = rips_persistence_with_classes_sparse(&matrix, &params)
+            .unwrap_or_else(|error| panic!("modulus {modulus}: {error}"));
+        assert_eq!(explained.diagram.bars, baseline.diagram.bars);
+        assert_eq!(explained.class_count(), 1);
+        validate_h1_cocycle(&matrix, &explained.classes().next().unwrap().cocycle).unwrap();
+        assert_eq!(explained.spaces, baseline.spaces, "modulus {modulus}");
     }
+}
+
+#[test]
+fn collapse_lift_rejects_classes_from_another_graph() {
+    let params = RipsParams::new(1).with_threshold(1.0);
+    let collapsed = crate::collapse::collapse_sparse(&square(), params.threshold).unwrap();
+    let other = SparseDistanceMatrix::from_triplets(
+        4,
+        &[(0, 1, 0.5), (1, 2, 1.0), (2, 3, 1.0), (0, 3, 1.0)],
+    )
+    .unwrap();
+    let explained = rips_persistence_with_classes_sparse(&other, &params).unwrap();
+    let class = explained.classes().next().unwrap();
+    validate_h1_cocycle(&collapsed.matrix, &class.cocycle).unwrap();
+
+    let error = lift_h1_classes(&collapsed, explained).unwrap_err();
+    assert!(error.to_string().contains("different active graph"));
+}
+
+#[test]
+fn collapse_lift_rejects_an_invalid_field() {
+    let params = RipsParams::new(1).with_threshold(1.0);
+    let collapsed = crate::collapse::collapse_sparse(&square(), params.threshold).unwrap();
+    let mut explained = rips_persistence_with_classes_sparse(&collapsed.matrix, &params).unwrap();
+    explained.spaces[0].basis[0].cocycle.modulus = 0;
+
+    let error = lift_h1_classes(&collapsed, explained).unwrap_err();
+    assert!(error.to_string().contains("modulus must be a prime"));
 }
 
 #[test]
@@ -325,6 +390,35 @@ fn scalar_classes_carry_interval_bound_provenance() {
 }
 
 #[test]
+fn negative_zero_threshold_gives_canonical_essential_classes() {
+    let distances = vec![0.0, 1.0, 0.0, 0.0, f64::INFINITY, 0.0];
+    let dense = crate::DistanceMatrix::from_condensed(distances).unwrap();
+    let sparse = dense.to_sparse_at(f64::INFINITY).unwrap();
+    let positive = RipsParams::new(1).with_threshold(0.0);
+    let expected = rips_persistence_with_classes_sparse(&sparse, &positive).unwrap();
+    let check = |explained: ExplainedDiagram| {
+        let class = explained.classes().next().unwrap();
+        assert!(class.interval.is_essential());
+        class.validate_provenance(&sparse).unwrap();
+        assert_eq!(class.cocycle.scale.to_bits(), 0.0f64.to_bits());
+        assert_eq!(explained.spaces, expected.spaces);
+    };
+
+    let params = positive.with_threshold(-0.0);
+    check(rips_persistence_with_classes_sparse(&sparse, &params).unwrap());
+    check(
+        crate::rips_cycles_with_classes_sparse(&sparse, &params)
+            .unwrap()
+            .0,
+    );
+    check(crate::rips_persistence_with_classes(&dense, &params).unwrap());
+    check(crate::rips_cycles_with_classes(&dense, &params).unwrap().0);
+    let collapsed = params.with_edge_collapse();
+    check(rips_persistence_with_classes_sparse(&sparse, &collapsed).unwrap());
+    check(crate::rips_persistence_with_classes(&dense, &collapsed).unwrap());
+}
+
+#[test]
 fn provenance_rejects_noncanonical_interval_deaths() {
     let matrix = square();
     let explained =
@@ -356,5 +450,39 @@ fn provenance_rejects_noncanonical_interval_deaths() {
                 .contains("representative is outside its interval"),
             "death {death:?}: {error}"
         );
+    }
+}
+
+#[test]
+fn sparse_cocycle_errors_name_the_first_defective_triangle() {
+    let mut edges = vec![
+        (0, 1, 1.0),
+        (0, 4, 1.0),
+        (1, 4, 1.0),
+        (0, 2, 1.0),
+        (0, 3, 1.0),
+        (2, 3, 1.0),
+    ];
+    let cocycle = Cocycle {
+        modulus: 5,
+        scale: 1.0,
+        terms: vec![
+            CocycleTerm {
+                u: 0,
+                v: 1,
+                coefficient: 1,
+            },
+            CocycleTerm {
+                u: 2,
+                v: 3,
+                coefficient: 3,
+            },
+        ],
+    };
+    for n in [5, 40] {
+        edges.extend((5..n).map(|leaf| (1, leaf, 1.0)));
+        let graph = SparseDistanceMatrix::from_triplets(n, &edges).unwrap();
+        let error = validate_h1_cocycle(&graph, &cocycle).unwrap_err();
+        assert!(error.to_string().contains("triangle (0, 1, 4)"), "{error}");
     }
 }

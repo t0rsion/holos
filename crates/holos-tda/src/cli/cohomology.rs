@@ -1,33 +1,64 @@
-//! Fixed-scale cohomology, circular-coordinate, and kinetic workflows.
+//! Fixed-scale cohomology and circular-coordinate workflows.
 
 use std::fmt::Write as _;
 use std::path::Path;
 
 use crate::{
-    CircularCoordinate, CircularCoordinateArtifact, CircularCoordinateParams, Cocycle,
-    CohomologyLimits, KineticEventKind, KineticFiltration, KineticLimits, KineticZigzagArtifact,
-    KineticZigzagArtifactLimits, PersistentClass, SparseDistanceMatrix, circular_coordinate,
+    CircularCoordinate, CircularCoordinateArtifact, CircularCoordinateParams, CochainTerm, Cocycle,
+    CohomologyLimits, PersistentClass, SparseDistanceMatrix, circular_coordinate,
     circular_coordinate_for_class, circular_coordinate_with_integral_lift,
-    cocycle_from_ripser_terms, cohomology_relation, cohomology_space, continue_circular_coordinate,
+    cocycle_from_ripser_terms, cohomology_relation, cohomology_space,
 };
 
-use super::args::{CircularCli, CohomologyCli, KineticCli};
+use super::args::{CircularCli, CohomologyCli};
 use super::circular_input::read_integral_lift;
 use super::class_record::read_persistent_class;
-use super::input::{
-    invalid_input, read_circular_cocycle_bounded, read_kinetic_edges, read_proof_input,
-    write_phases, write_via_temporary,
-};
+use super::input::{encode_phase_bytes, invalid_input, read_circular_cocycle, read_proof_input};
+use super::output::{OutputSet, validate_output_paths, write_via_temporary};
 
 pub(super) fn run_cohomology(cli: CohomologyCli) -> crate::Result<()> {
-    let graph = read_proof_input(&cli.input, cli.format, cli.threads, Some(cli.scale))?;
+    validate_cocycle_export(&cli)?;
     let limits = CohomologyLimits::default();
+    cli.source.validate(limits.max_vertices)?;
+    let graph = read_proof_input(
+        &cli.input,
+        cli.source,
+        cli.threads,
+        Some(cli.scale),
+        limits.max_vertices,
+    )?;
     let space = cohomology_space(&graph, cli.dimension, cli.scale, cli.modulus, limits)?;
+    report_cohomology_space(&space);
+    if let Some(other) = &cli.other {
+        let other_graph = read_proof_input(
+            other,
+            cli.source,
+            cli.threads,
+            Some(cli.scale),
+            limits.max_vertices,
+        )?;
+        let other_space =
+            cohomology_space(&other_graph, cli.dimension, cli.scale, cli.modulus, limits)?;
+        let relation = cohomology_relation(&graph, &space, &other_graph, &other_space, limits)?;
+        println!(
+            "relation rank {} from image ranks {} and {}, kernel ranks {} and {}; isomorphism {}",
+            relation.relation_rank(),
+            relation.old_image_rank(),
+            relation.new_image_rank(),
+            relation.old_kernel_rank(),
+            relation.new_kernel_rank(),
+            relation.is_isomorphism()
+        );
+    }
+    write_selected_cocycle(&cli, space.basis())
+}
+
+fn report_cohomology_space(space: &crate::CohomologySpace) {
     println!(
         "H{} at {} over Z/{} has rank {} and space id {}",
-        cli.dimension,
-        cli.scale,
-        cli.modulus,
+        space.dimension(),
+        space.scale(),
+        space.modulus(),
         space.rank(),
         space.id()
     );
@@ -42,30 +73,76 @@ pub(super) fn run_cohomology(cli: CohomologyCli) -> crate::Result<()> {
         }
         println!("basis {} {} [{}]", class.basis_index, class.id, terms);
     }
-    if let Some(other) = cli.other {
-        let other_graph = read_proof_input(&other, cli.format, cli.threads, Some(cli.scale))?;
-        let other_space =
-            cohomology_space(&other_graph, cli.dimension, cli.scale, cli.modulus, limits)?;
-        let relation = cohomology_relation(&graph, &space, &other_graph, &other_space, limits)?;
-        println!(
-            "relation rank {} from image ranks {} and {}, kernel ranks {} and {}; isomorphism {}",
-            relation.relation_rank,
-            relation.old_image_rank,
-            relation.new_image_rank,
-            relation.old_kernel_rank,
-            relation.new_kernel_rank,
-            relation.is_isomorphism()
-        );
+}
+
+fn validate_cocycle_export(cli: &CohomologyCli) -> crate::Result<()> {
+    match (cli.cocycle.as_deref(), cli.basis) {
+        (None, None) => Ok(()),
+        (Some(output), Some(_)) => {
+            if cli.dimension != 1 {
+                return Err(invalid_input("--cocycle requires --homology-dim 1"));
+            }
+            validate_output_paths(
+                "cohomology",
+                std::iter::once(cli.input.as_path()).chain(cli.other.as_deref()),
+                &[("cocycle", Some(output))],
+            )
+        }
+        _ => Err(invalid_input("--cocycle and --basis must be used together")),
     }
-    Ok(())
+}
+
+fn write_selected_cocycle(
+    cli: &CohomologyCli,
+    basis: &[crate::CohomologyClass],
+) -> crate::Result<()> {
+    let (Some(path), Some(index)) = (cli.cocycle.as_deref(), cli.basis) else {
+        return Ok(());
+    };
+    let class = basis.get(index).ok_or_else(|| {
+        invalid_input(format!(
+            "--basis {index} is out of range for H1 at scale {} over Z/{} (rank {})",
+            cli.scale,
+            cli.modulus,
+            basis.len()
+        ))
+    })?;
+    write_ripser_cocycle(path, &class.terms, cli.modulus)
+}
+
+fn write_ripser_cocycle(path: &Path, terms: &[CochainTerm], modulus: u32) -> crate::Result<()> {
+    let mut output = String::new();
+    for term in terms {
+        let [u, v] = term.simplex.as_slice() else {
+            return Err(invalid_input(
+                "selected H1 basis contains a non-edge simplex",
+            ));
+        };
+        writeln!(output, "{v} {u} {}", modulus - term.coefficient)
+            .expect("writing to a string cannot fail");
+    }
+    write_via_temporary(path, output.as_bytes())
 }
 
 pub(super) fn run_circular(cli: CircularCli) -> crate::Result<()> {
+    validate_output_paths(
+        "circular",
+        [cli.input.as_path(), cli.cocycle.as_path()]
+            .into_iter()
+            .chain(cli.other.as_deref())
+            .chain(cli.integral_lift.as_deref()),
+        &[
+            ("artifact", Some(cli.output.as_path())),
+            ("phase", cli.phases.as_deref()),
+            ("continued phase", cli.continued_phases.as_deref()),
+        ],
+    )?;
     let params = CircularCoordinateParams {
         tolerance: cli.tolerance,
         max_iterations: cli.max_iterations,
         cohomology: CohomologyLimits::default(),
     };
+    cli.source.validate(params.cohomology.max_vertices)?;
     let selected = selected_class(&cli)?;
     let scale = circular_scale(selected.as_ref(), cli.scale)?;
     validate_circular_continuation(&cli, selected.as_ref())?;
@@ -79,7 +156,13 @@ fn prepare_circular_input(
     params: CircularCoordinateParams,
     scale: f64,
 ) -> crate::Result<(SparseDistanceMatrix, CircularCoordinate)> {
-    let graph = read_proof_input(&cli.input, cli.format, cli.threads, Some(scale))?;
+    let graph = read_proof_input(
+        &cli.input,
+        cli.source,
+        cli.threads,
+        Some(scale),
+        params.cohomology.max_vertices,
+    )?;
     let coordinate = circular_coordinate_input(cli, selected, &graph, params, scale)?;
     Ok((graph, coordinate))
 }
@@ -91,12 +174,15 @@ fn write_circular_outputs(
     params: CircularCoordinateParams,
     scale: f64,
 ) -> crate::Result<()> {
-    if let Some(path) = &cli.phases {
-        write_phases(path, &coordinate.phase)?;
-    }
-    let artifact = circular_artifact(cli, graph, coordinate, params, scale)?;
+    let (artifact, continued_phases) = circular_artifact(cli, graph, coordinate, params, scale)?;
     let bytes = artifact.encode().map_err(invalid_input)?;
-    write_via_temporary(&cli.output, &bytes)?;
+    let mut outputs = OutputSet::default();
+    outputs.stage(&cli.output, &bytes)?;
+    stage_phases(&mut outputs, cli.phases.as_deref(), &coordinate.phase)?;
+    if let Some(phases) = continued_phases {
+        stage_phases(&mut outputs, cli.continued_phases.as_deref(), &phases)?;
+    }
+    outputs.publish()?;
     println!(
         "wrote {} circular states, {} coordinates, and {} active edges to {}",
         artifact.summary().states,
@@ -104,6 +190,13 @@ fn write_circular_outputs(
         artifact.summary().edges,
         cli.output.display()
     );
+    Ok(())
+}
+
+fn stage_phases(outputs: &mut OutputSet, path: Option<&Path>, phases: &[f64]) -> crate::Result<()> {
+    if let Some(path) = path {
+        outputs.stage(path, &encode_phase_bytes(phases, usize::MAX)?)?;
+    }
     Ok(())
 }
 
@@ -172,10 +265,7 @@ fn validate_selected_class(
     class: &PersistentClass,
     scale: f64,
 ) -> crate::Result<()> {
-    if cli
-        .scale
-        .is_some_and(|declared| declared.to_bits() != scale.to_bits())
-    {
+    if cli.scale.is_some_and(|declared| declared != scale) {
         return Err(crate::Error::InvalidInput(
             "--at differs from the selected persistent class scale".into(),
         ));
@@ -197,7 +287,7 @@ fn raw_circular_cocycle(
     scale: f64,
 ) -> crate::Result<Cocycle> {
     let modulus = cli.modulus.unwrap_or(47);
-    let rows = read_circular_cocycle_bounded(&cli.cocycle, modulus, cli.max_record_bytes)?;
+    let rows = read_circular_cocycle(&cli.cocycle, modulus, cli.max_record_bytes)?;
     cocycle_from_ripser_terms(graph, modulus, scale, &rows)
 }
 
@@ -229,148 +319,42 @@ fn circular_artifact(
     coordinate: &CircularCoordinate,
     params: CircularCoordinateParams,
     scale: f64,
-) -> crate::Result<CircularCoordinateArtifact> {
+) -> crate::Result<(CircularCoordinateArtifact, Option<Vec<f64>>)> {
     let Some(other_path) = &cli.other else {
-        return CircularCoordinateArtifact::from_coordinate(graph, coordinate);
+        return Ok((
+            CircularCoordinateArtifact::from_coordinate(graph, coordinate)?,
+            None,
+        ));
     };
-    let other = read_proof_input(other_path, cli.format, cli.threads, Some(scale))?;
-    let continuation = continue_circular_coordinate(graph, coordinate, &other, params)?;
-    write_continued_phases(cli, &continuation)?;
+    let other = read_proof_input(
+        other_path,
+        cli.source,
+        cli.threads,
+        Some(scale),
+        params.cohomology.max_vertices,
+    )?;
+    let (artifact, continuation) =
+        CircularCoordinateArtifact::build_continuation(graph, coordinate, &other, params)?;
     eprintln!(
         "circular continuation: {:?}, ambiguity rank {}",
         continuation.topology.kind,
         continuation.topology.ambiguity.len()
     );
-    CircularCoordinateArtifact::from_continuation(
-        graph,
-        coordinate,
-        &other,
-        &continuation,
-        params.cohomology,
-    )
+    Ok((artifact, continued_phases(cli, continuation)?))
 }
 
-fn write_continued_phases(
+fn continued_phases(
     cli: &CircularCli,
-    continuation: &crate::CircularCoordinateContinuation,
-) -> crate::Result<()> {
-    let Some(path) = &cli.continued_phases else {
-        return Ok(());
-    };
-    let continued = continuation.coordinate.as_ref().ok_or_else(|| {
+    continuation: crate::CircularCoordinateContinuation,
+) -> crate::Result<Option<Vec<f64>>> {
+    if cli.continued_phases.is_none() {
+        return Ok(None);
+    }
+    let continued = continuation.coordinate.ok_or_else(|| {
         crate::Error::InvalidInput(format!(
             "continued phases need a unique continuation, got {:?}",
             continuation.topology.kind
         ))
     })?;
-    write_phases(path, &continued.phase)
-}
-
-fn kinetic_kind(kind: &KineticEventKind) -> String {
-    match kind {
-        KineticEventKind::ThresholdCrossing { edge } => {
-            format!("threshold ({}, {})", edge.u, edge.v)
-        }
-        KineticEventKind::EdgeOrderSwap { first, second } => format!(
-            "order ({}, {}) with ({}, {})",
-            first.u, first.v, second.u, second.v
-        ),
-    }
-}
-
-pub(super) fn run_kinetic(cli: KineticCli) -> crate::Result<()> {
-    let edges = read_kinetic_edges(&cli.input, cli.max_artifact_bytes)?;
-    let trajectory = KineticFiltration::new(
-        cli.vertices,
-        edges,
-        cli.start,
-        cli.end,
-        KineticLimits::default(),
-    )?;
-    let schedule = trajectory.events(cli.scale)?;
-    report_kinetic_schedule(&schedule);
-    if let (Some(dimension), Some(scale)) = (cli.dimension, cli.scale) {
-        run_kinetic_cohomology(&cli, &trajectory, dimension, scale)?;
-    }
-    Ok(())
-}
-
-pub(super) fn report_kinetic_schedule(schedule: &crate::KineticSchedule) {
-    println!(
-        "certified {} isolated events and {} persistent ties on [{}, {}]",
-        schedule.events.len(),
-        schedule.persistent_ties,
-        schedule.start,
-        schedule.end
-    );
-    for event in &schedule.events {
-        let kinds = event
-            .kinds
-            .iter()
-            .map(kinetic_kind)
-            .collect::<Vec<_>>()
-            .join(", ");
-        println!(
-            "event {} in [{}, {}]: {}",
-            event.time, event.lower, event.upper, kinds
-        );
-    }
-}
-
-pub(super) fn run_kinetic_cohomology(
-    cli: &KineticCli,
-    trajectory: &KineticFiltration,
-    dimension: usize,
-    scale: f64,
-) -> crate::Result<()> {
-    let relations =
-        trajectory.cohomology_events(dimension, scale, cli.modulus, CohomologyLimits::default())?;
-    for event in relations {
-        println!(
-            "H{} event {}: rank {} to {}, relation rank {}",
-            dimension,
-            event.event.time,
-            event.before_rank,
-            event.after_rank,
-            event.relation.relation_rank
-        );
-    }
-    if let Some(output) = &cli.zigzag {
-        write_kinetic_zigzag(cli, trajectory, dimension, scale, output)?;
-    }
-    Ok(())
-}
-
-fn write_kinetic_zigzag(
-    cli: &KineticCli,
-    trajectory: &KineticFiltration,
-    dimension: usize,
-    scale: f64,
-    output: &Path,
-) -> crate::Result<()> {
-    let limits = KineticZigzagArtifactLimits {
-        max_bytes: cli.max_artifact_bytes,
-        ..KineticZigzagArtifactLimits::default()
-    };
-    let (artifact, zigzag) =
-        KineticZigzagArtifact::build(trajectory, dimension, scale, cli.modulus, limits)?;
-    let bytes = artifact.encode(limits)?;
-    write_via_temporary(output, &bytes)?;
-    let summary = artifact.summary();
-    println!(
-        "wrote H{} kinetic zigzag with {} nodes, {} arrows, {} interval spaces, {} interval copies, and {} bytes",
-        dimension,
-        summary.nodes,
-        summary.arrows,
-        summary.intervals,
-        summary.interval_copies,
-        bytes.len()
-    );
-    for interval in zigzag.barcode.intervals {
-        println!(
-            "zigzag [{}..={}] multiplicity {} id {}",
-            interval.start, interval.end, interval.multiplicity, interval.id
-        );
-    }
-    Ok(())
+    Ok(Some(continued.phase))
 }

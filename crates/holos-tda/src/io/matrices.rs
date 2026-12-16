@@ -1,9 +1,11 @@
 use std::path::Path;
 
+#[cfg(feature = "cli")]
+use crate::distances::clipped::{Clipped, Selection};
 use crate::{DistanceMatrix, Error, Result, SparseDistanceMatrix};
 
-use super::scanner::{Parse, is_separator, is_skipped, parse_numbers, tokens};
-use super::window::for_each_window;
+use super::scanner::{Parse, is_separator, is_skipped, line_chunks, parse_numbers, tokens};
+use super::window::{count_newlines, for_each_window};
 
 /// Read a condensed lower-triangle distance matrix (ripser's `lower-distance`
 /// format): all comma- and/or whitespace-separated numbers in file order,
@@ -17,6 +19,176 @@ pub fn read_lower_distance_matrix(path: &Path, threads: usize) -> Result<Distanc
         sink.window(&name, first_line, text)
     })?;
     DistanceMatrix::from_condensed(sink.data)
+}
+
+/// Give the consumer each complete row, even when it spans text windows.
+/// Discard the result of earlier callbacks on error. A later syntax error
+/// takes precedence over the shape and value checks.
+#[cfg(feature = "cli")]
+pub(crate) fn read_lower_rows(
+    path: &Path,
+    threads: usize,
+    mut row: impl FnMut(&mut [f64]),
+) -> Result<usize> {
+    let name = path.display().to_string();
+    let mut parse = Parse::new(threads);
+    let mut pending = Vec::new();
+    let mut count = 0u128;
+    let mut width = 1;
+    let mut valid = Ok(());
+    let mut complete = |values: &mut [f64]| {
+        if valid.is_ok() {
+            valid = crate::distances::validate_condensed(values, |i| (count + i as u128) as usize)
+                .map(|()| row(values));
+        }
+        count += values.len() as u128;
+    };
+    for_each_window(path, 1, |first, text| {
+        // An oversized window starts with one line that no worker can split.
+        if parse.workers(text) == 1 || text.len() > super::window::WINDOW_BYTES {
+            let scan = scan_condensed(text, |value| {
+                pending.push(value);
+                if pending.len() == width {
+                    complete(&mut pending);
+                    pending.clear();
+                    width += 1;
+                }
+            });
+            return line_count(&name, first, scan);
+        }
+        let (chunks, lines) = scan_chunks(&mut parse, &name, first, text, numeric_chunk)?;
+        for mut chunk in chunks {
+            complete_rows(&mut chunk, &mut pending, &mut width, &mut complete);
+        }
+        Ok(lines)
+    })?;
+    let total = usize::try_from(count + pending.len() as u128)
+        .map_err(|_| Error::InvalidInput("too many condensed distances".into()))?;
+    let n = crate::distances::condensed_size(total)?;
+    valid?;
+    Ok(n)
+}
+
+// Pass complete rows in place. Only a row crossing a chunk needs a copy.
+#[cfg(feature = "cli")]
+fn complete_rows(
+    mut chunk: &mut [f64],
+    pending: &mut Vec<f64>,
+    width: &mut usize,
+    complete: &mut impl FnMut(&mut [f64]),
+) {
+    while !chunk.is_empty() {
+        let need = *width - pending.len();
+        if chunk.len() < need {
+            pending.extend_from_slice(chunk);
+            break;
+        }
+        let (part, rest) = chunk.split_at_mut(need);
+        if pending.is_empty() {
+            complete(part);
+        } else {
+            pending.extend_from_slice(part);
+            complete(pending);
+            pending.clear();
+        }
+        *width += 1;
+        chunk = rest;
+    }
+}
+
+#[cfg(feature = "cli")]
+pub(crate) enum LowerInput {
+    Full(DistanceMatrix),
+    Packed(Clipped),
+}
+
+#[cfg(feature = "cli")]
+impl LowerInput {
+    pub(crate) fn len(&self) -> usize {
+        use crate::distances::LowerTriangle;
+        match self {
+            Self::Full(matrix) => matrix.len(),
+            Self::Packed(matrix) => matrix.len(),
+        }
+    }
+}
+
+/// Keep one text window for a clipped input. The sample chooses the layout
+/// only. The scanner still checks every token in source order.
+#[cfg(feature = "cli")]
+pub(crate) fn read_lower(path: &Path, threads: usize, cutoff: Option<f64>) -> Result<LowerInput> {
+    let Some(cutoff) = cutoff.filter(|t| t.is_finite() && *t >= 0.0) else {
+        return read_lower_distance_matrix(path, threads).map(LowerInput::Full);
+    };
+    let name = path.display().to_string();
+    let mut sink = CondensedSink::new(threads);
+    let mut packed = None;
+    let mut next_check = 1024;
+    for_each_window(path, 1, |first, text| {
+        if packed.is_none() && sink.data.is_empty() && sparse_sample(text, cutoff) {
+            packed = Some(Selection::new(cutoff));
+        }
+        if let Some(data) = &mut packed {
+            return pack_window(&mut sink.parse, &name, first, text, data);
+        }
+        let lines = sink.window(&name, first, text)?;
+        let len = sink.data.len();
+        // A dense group can fill the sample. Recheck after each doubling
+        // so that the total number of entries inspected stays below 2 * len.
+        if len >= next_check {
+            next_check = len.saturating_mul(2);
+            if sink.data.iter().filter(|&&d| d <= cutoff).count() <= len / 3 {
+                packed = Some(Selection::from_prefix(
+                    cutoff,
+                    std::mem::take(&mut sink.data),
+                ));
+            }
+        }
+        Ok(lines)
+    })?;
+    match packed {
+        Some(data) => data.finish().map(LowerInput::Packed),
+        None => DistanceMatrix::from_condensed(sink.data).map(LowerInput::Full),
+    }
+}
+
+// Above one third, H1 can select compact storage and undo the packing.
+#[cfg(feature = "cli")]
+fn sparse_sample(text: &str, cutoff: f64) -> bool {
+    const SAMPLE: usize = 512;
+    let (seen, kept) = text
+        .lines()
+        .filter(|line| !is_skipped(line))
+        .flat_map(tokens)
+        .take(SAMPLE)
+        .filter_map(|s| s.parse::<f64>().ok())
+        .fold((0, 0), |(seen, kept), d| {
+            (seen + 1, kept + usize::from(d <= cutoff))
+        });
+    seen == SAMPLE && 3 * kept <= SAMPLE
+}
+
+#[cfg(feature = "cli")]
+fn pack_window(
+    parse: &mut Parse,
+    name: &str,
+    first: usize,
+    text: &str,
+    data: &mut Selection,
+) -> Result<usize> {
+    if parse.workers(text) == 1 {
+        let scan = scan_condensed(text, |v| data.push(v));
+        return line_count(name, first, scan);
+    }
+    let (parts, lines) = scan_chunks(parse, name, first, text, |chunk| {
+        let mut part = data.empty_chunk();
+        let scan = scan_condensed(chunk, |v| part.push(v));
+        (part, scan)
+    })?;
+    for part in parts {
+        data.append(part)?;
+    }
+    Ok(lines)
 }
 
 /// Parse the numbers of a condensed lower-triangle distance matrix from
@@ -47,40 +219,78 @@ impl CondensedSink {
     }
 
     pub(super) fn window(&mut self, name: &str, first_line: usize, text: &str) -> Result<usize> {
-        let (chunks, newlines) = self.parse.map(text, first_line, |first, chunk| {
-            condensed_chunk(name, first, chunk)
-        });
-        let total: usize = chunks
-            .iter()
-            .map_while(|chunk| chunk.as_ref().ok())
-            .map(Vec::len)
-            .sum();
-        self.data.reserve(total);
-        for chunk in chunks {
-            let mut chunk = chunk?;
-            if self.data.is_empty() {
-                self.data = chunk;
-            } else {
-                self.data.append(&mut chunk);
-            }
+        if self.parse.workers(text) == 1 {
+            let scan = append_condensed(text, &mut self.data);
+            return line_count(name, first_line, scan);
         }
-        Ok(newlines)
+        let (chunks, lines) = scan_chunks(&mut self.parse, name, first_line, text, numeric_chunk)?;
+        append_chunks(&mut self.data, chunks);
+        Ok(lines)
     }
 }
 
-fn condensed_chunk(name: &str, first_line: usize, text: &str) -> Result<Vec<f64>> {
-    // A written distance takes at least a digit and a separator; the
-    // benchmark files average nineteen bytes per number.
-    let mut data = Vec::with_capacity(text.len() / 12);
-    for (idx, line) in text.lines().enumerate() {
-        let lineno = first_line + idx;
-        if is_skipped(line) {
-            continue;
-        }
-        parse_numbers(line, |v| data.push(v))
-            .map_err(|t| Error::InvalidInput(format!("{name}:{lineno}: not a number: {t:?}")))?;
+fn append_chunks<T>(data: &mut Vec<T>, chunks: Vec<Vec<T>>) {
+    let mut chunks = chunks.into_iter();
+    if data.is_empty() {
+        *data = chunks.next().unwrap_or_default();
     }
-    Ok(data)
+    data.reserve(chunks.as_slice().iter().map(Vec::len).sum());
+    for mut chunk in chunks {
+        data.append(&mut chunk);
+    }
+}
+
+type Scan<'a> = std::result::Result<usize, (usize, &'a str)>;
+
+// The first failing token in a chunk has a local line index. Translating
+// it after parsing avoids a separate pass to count newlines.
+fn line_count(name: &str, first: usize, scan: Scan<'_>) -> Result<usize> {
+    scan.map_err(|(i, token)| {
+        let line = first + i;
+        Error::InvalidInput(format!("{name}:{line}: not a number: {token:?}"))
+    })
+}
+
+fn scan_chunks<'a, T: Send>(
+    parse: &mut Parse,
+    name: &str,
+    first: usize,
+    text: &'a str,
+    scan: impl Fn(&'a str) -> (T, Scan<'a>) + Send + Sync,
+) -> Result<(Vec<T>, usize)> {
+    let chunks = line_chunks(text, parse.workers(text));
+    let mut lines = 0;
+    let values = parse
+        .map_chunks(chunks, scan)
+        .into_iter()
+        .map(|(part, result)| {
+            lines += line_count(name, first + lines, result)?;
+            Ok(part)
+        })
+        .collect::<Result<_>>()?;
+    Ok((values, lines))
+}
+
+fn numeric_chunk(text: &str) -> (Vec<f64>, Scan<'_>) {
+    let mut values = Vec::new();
+    let scan = append_condensed(text, &mut values);
+    (values, scan)
+}
+
+fn append_condensed<'a>(text: &'a str, data: &mut Vec<f64>) -> Scan<'a> {
+    data.reserve(text.len() / 12);
+    scan_condensed(text, |v| data.push(v))
+}
+
+fn scan_condensed(text: &str, mut push: impl FnMut(f64)) -> Scan<'_> {
+    let mut rows = 0;
+    for line in text.lines() {
+        if !is_skipped(line) {
+            parse_numbers(line, &mut push).map_err(|t| (rows, t))?;
+        }
+        rows += 1;
+    }
+    Ok(rows - usize::from(!text.is_empty() && !text.ends_with('\n')))
 }
 
 /// Parse a decimal vertex index at `bytes[i..]` on an ASCII line. Returns the
@@ -105,12 +315,35 @@ fn parse_index(bytes: &[u8], mut i: usize) -> Option<(usize, usize)> {
 ///
 /// `threads` is the worker budget for the parse. See `parse_triplets`.
 pub fn read_sparse_matrix(path: &Path, threads: usize) -> Result<SparseDistanceMatrix> {
+    let (n, triplets) = read_sparse_entries(path, threads, None, usize::MAX)?;
+    SparseDistanceMatrix::from_triplets(n, &triplets)
+}
+
+pub(crate) fn read_sparse_entries(
+    path: &Path,
+    threads: usize,
+    vertex_count: Option<usize>,
+    max_vertices: usize,
+) -> Result<(usize, Vec<Triplet>)> {
     let name = path.display().to_string();
     let mut sink = TripletSink::new(threads);
     for_each_window(path, threads, |first_line, text| {
         sink.window(&name, first_line, text)
     })?;
-    SparseDistanceMatrix::from_triplets(sink.n, &sink.triplets)
+    let n = vertex_count.unwrap_or(sink.n);
+    if n < sink.n {
+        return Err(Error::InvalidInput(format!(
+            "{name}: vertex index {} requires at least {} vertices",
+            sink.n - 1,
+            sink.n
+        )));
+    }
+    if n > max_vertices {
+        return Err(Error::InvalidInput(format!(
+            "{name}: inferred vertex count {n} exceeds the limit of {max_vertices} vertices"
+        )));
+    }
+    Ok((n, sink.triplets))
 }
 
 /// One `i j d` line of a sparse matrix file: two vertex indices and a distance.
@@ -146,31 +379,36 @@ impl TripletSink {
     }
 
     pub(super) fn window(&mut self, name: &str, first_line: usize, text: &str) -> Result<usize> {
-        let (chunks, newlines) = self.parse.map(text, first_line, |first, chunk| {
-            triplet_chunk(name, first, chunk)
-        });
-        let total: usize = chunks
-            .iter()
-            .map_while(|chunk| chunk.as_ref().ok())
-            .map(|(_, triplets)| triplets.len())
-            .sum();
-        self.triplets.reserve(total);
-        for chunk in chunks {
-            let (chunk_n, mut chunk_triplets) = chunk?;
-            self.n = self.n.max(chunk_n);
-            if self.triplets.is_empty() {
-                self.triplets = chunk_triplets;
-            } else {
-                self.triplets.append(&mut chunk_triplets);
-            }
+        if self.parse.workers(text) == 1 {
+            let newlines = count_newlines(text.as_bytes());
+            let rows = newlines + usize::from(!text.ends_with('\n'));
+            // Each triplet needs six bytes except for an optional final newline.
+            self.triplets.reserve(rows.min(text.len().div_ceil(6)));
+            let n = append_triplets(name, first_line, text, &mut self.triplets)?;
+            self.n = self.n.max(n);
+            return Ok(newlines);
         }
+        let (chunks, newlines) = self.parse.map(text, first_line, |first, chunk| {
+            let mut triplets = Vec::with_capacity(chunk.len() / 24);
+            let n = append_triplets(name, first, chunk, &mut triplets)?;
+            Ok::<_, Error>((n, triplets))
+        });
+        let triplets = chunks.into_iter().map(|chunk| {
+            let (n, triplets) = chunk?;
+            self.n = self.n.max(n);
+            Ok(triplets)
+        });
+        append_chunks(&mut self.triplets, triplets.collect::<Result<_>>()?);
         Ok(newlines)
     }
 }
 
-fn triplet_chunk(name: &str, first_line: usize, text: &str) -> Result<(usize, Vec<Triplet>)> {
-    // A triplet line takes at least six bytes.
-    let mut triplets: Vec<Triplet> = Vec::with_capacity(text.len() / 24);
+fn append_triplets(
+    name: &str,
+    first_line: usize,
+    text: &str,
+    triplets: &mut Vec<Triplet>,
+) -> Result<usize> {
     let mut n = 0usize;
     for (idx, line) in text.lines().enumerate() {
         let lineno = first_line + idx;
@@ -188,7 +426,7 @@ fn triplet_chunk(name: &str, first_line: usize, text: &str) -> Result<(usize, Ve
         n = n.max(i + 1).max(j + 1);
         triplets.push((i, j, d));
     }
-    Ok((n, triplets))
+    Ok(n)
 }
 
 /// The byte-scanning triplet parser. `None` sends the line to the slow

@@ -63,8 +63,8 @@ fn assert_oracle_prime(modulus: u64) {
 
 fn oracle_simplices(dist: &DistanceMatrix, max_dim: usize, threshold: f64) -> Vec<Simplex> {
     let mut simplices = Vec::new();
-    for dim in 0..=max_dim + 1 {
-        for verts in combinations(dist.len(), dim + 1) {
+    for size in 1..=max_dim.saturating_add(2).min(dist.len()) {
+        for verts in combinations(dist.len(), size) {
             let diam = diameter(dist, &verts);
             if diam.is_finite() && diam <= threshold {
                 simplices.push(Simplex { verts, diam });
@@ -277,6 +277,13 @@ mod tests {
 
     fn bars(d: &Diagram, dim: usize) -> Vec<(f64, f64)> {
         d.in_dim(dim).map(|b| (b.birth, b.death)).collect()
+    }
+
+    #[test]
+    fn oracle_clamps_dimension_to_available_vertices() {
+        let graph = DistanceMatrix::from_condensed(vec![1.0]).unwrap();
+        let diagram = rips_persistence_oracle(&graph, usize::MAX, None);
+        assert_eq!(bars(&diagram, 0), vec![(0.0, 1.0), (0.0, f64::INFINITY)]);
     }
 
     #[test]

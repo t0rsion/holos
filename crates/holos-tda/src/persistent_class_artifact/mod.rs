@@ -2,6 +2,7 @@
 
 mod build;
 mod model;
+mod source;
 mod wire;
 
 #[cfg(test)]

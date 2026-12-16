@@ -2,8 +2,6 @@
 
 mod bipersistence;
 mod explicit;
-mod geometry;
-mod portfolio;
 
 use std::process::ExitCode;
 use std::time::Duration;
@@ -64,9 +62,7 @@ fn run(repetitions: usize) -> Result<(), String> {
     );
     for measurement in [
         bipersistence::measure(repetitions)?,
-        portfolio::measure(repetitions)?,
         explicit::measure(repetitions)?,
-        geometry::measure(repetitions)?,
     ] {
         print_measurement(measurement);
     }

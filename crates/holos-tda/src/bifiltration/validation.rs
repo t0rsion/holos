@@ -89,11 +89,11 @@ pub(super) fn validate_vertex_keys(
     vertex_count: usize,
     vertices: &[MulticriticalSimplex],
 ) -> Result<()> {
-    let keys = vertices
+    if vertices
         .iter()
         .map(|simplex| simplex.vertices[0])
-        .collect::<Vec<_>>();
-    if keys != (0..vertex_count).collect::<Vec<_>>() {
+        .ne(0..vertex_count)
+    {
         return Err(Error::InvalidInput(
             "bifiltration zero-simplices must name every input vertex once".into(),
         ));
@@ -101,15 +101,15 @@ pub(super) fn validate_vertex_keys(
     Ok(())
 }
 
-pub(super) fn validate_face_support(grades: &BTreeMap<Vec<usize>, &BirthAntichain>) -> Result<()> {
+pub(super) fn validate_face_support(grades: &BTreeMap<&[usize], &BirthAntichain>) -> Result<()> {
     for (simplex, births) in grades {
         if simplex.len() <= 1 {
             continue;
         }
         for removed in 0..simplex.len() {
-            let mut face = simplex.clone();
+            let mut face = simplex.to_vec();
             face.remove(removed);
-            let face_births = grades.get(&face).ok_or_else(|| {
+            let face_births = grades.get(face.as_slice()).ok_or_else(|| {
                 Error::InvalidInput(format!(
                     "bifiltration simplex {simplex:?} is missing the face {face:?}"
                 ))

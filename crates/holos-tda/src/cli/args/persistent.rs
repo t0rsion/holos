@@ -2,49 +2,68 @@
 
 use std::path::PathBuf;
 
-use clap::Parser;
+use clap::Args;
 
-use super::{InputFormat, version_string};
+use super::GraphInput;
 
-#[derive(Parser)]
+#[derive(Args)]
 #[command(
-    name = "holos persistent-class",
-    version = version_string(),
-    about = "Build a checked persistent H1 class artifact",
-    after_help = "OUTPUT is a HOLOSPC artifact. Check it with: holos-check OUTPUT"
+    about = "List H1 intervals and class IDs from --representatives JSON",
+    after_help = "Pass the listed indices and --class-spaces FILE to persistent-class or persistent-circular with the same input and threshold. For automatic circular lifting, generate the records over an odd prime such as --modulus 47. Listing reads the records without checking the source graph."
+)]
+pub(crate) struct ListClassesCli {
+    /// JSON file written by --representatives
+    pub(crate) file: PathBuf,
+
+    /// Byte limit for the JSON file
+    #[arg(long, value_name = "BYTES", default_value_t = 1usize << 30)]
+    pub(crate) max_artifact_bytes: usize,
+}
+
+#[derive(Args)]
+#[command(
+    about = "Certify one persistent H1 class",
+    after_help = "Pass --class-spaces FILE to validate --space and --basis against JSON written by --representatives. Run holos-check OUTPUT to verify the class and its cycle."
 )]
 pub(crate) struct PersistentClassCli {
     /// Source graph in the selected input format
     pub(crate) input: PathBuf,
 
-    /// Output `HOLOSPC` artifact
+    /// Path for the checked artifact
     pub(crate) output: PathBuf,
 
-    /// Zero-based interval-space position in the native H1 diagram
+    /// Index of the H1 interval space, starting at 0
     #[arg(long, value_name = "N")]
     pub(crate) space: usize,
 
-    /// Zero-based basis position in the selected interval space
+    /// Basis index within the selected space, starting at 0
     #[arg(long, value_name = "N")]
     pub(crate) basis: usize,
 
-    /// Coefficient field Z/p; must be a prime below 32768
-    #[arg(long, value_name = "P", default_value_t = 47)]
-    pub(crate) modulus: u32,
+    /// Check the selection against --representatives JSON. Run holos
+    /// list-classes FILE to find the indices
+    #[arg(long, value_name = "FILE")]
+    pub(crate) class_spaces: Option<PathBuf>,
 
-    /// Filtration threshold. Sparse input defaults to all listed edges
-    #[arg(long, value_name = "T")]
+    /// Prime below 32768. Defaults to the selected class's modulus or 47
+    #[arg(long, value_name = "P")]
+    pub(crate) modulus: Option<u32>,
+
+    /// Threshold for class selection. With --class-spaces, point clouds and
+    /// lower-distance matrices default to the enclosing radius. Otherwise,
+    /// selection uses all edges by default. The artifact binds every finite
+    /// source edge, even above the threshold.
+    #[arg(long, value_name = "T", value_parser = super::parse_scale)]
     pub(crate) threshold: Option<f64>,
 
-    /// Input format. Inferred when omitted. Sparse is never inferred
-    #[arg(long, value_enum)]
-    pub(crate) format: Option<InputFormat>,
+    #[command(flatten)]
+    pub(crate) source: GraphInput,
 
     /// Worker budget for input parsing and persistence reduction
     #[arg(long, value_name = "N", default_value_t = 1)]
     pub(crate) threads: usize,
 
-    /// Largest accepted artifact envelope
+    /// Byte limit for the artifact and for the class JSON input
     #[arg(long, value_name = "BYTES", default_value_t = 1usize << 30)]
     pub(crate) max_artifact_bytes: usize,
 
@@ -53,35 +72,14 @@ pub(crate) struct PersistentClassCli {
     pub(crate) record: Option<PathBuf>,
 }
 
-#[derive(Parser)]
+#[derive(Args)]
 #[command(
-    name = "holos persistent-circular",
-    version = version_string(),
     about = "Build a checked circular coordinate for one persistent H1 class",
-    after_help = "OUTPUT is a HOLOSPH artifact. Check it with: holos-check OUTPUT"
+    after_help = "Run holos-check OUTPUT to verify the class and its coordinate."
 )]
 pub(crate) struct PersistentCircularCli {
-    /// Source graph in the selected input format
-    pub(crate) input: PathBuf,
-
-    /// Output `HOLOSPH` artifact
-    pub(crate) output: PathBuf,
-
-    /// Zero-based interval-space position in the native H1 diagram
-    #[arg(long, value_name = "N")]
-    pub(crate) space: usize,
-
-    /// Zero-based basis position in the selected interval space
-    #[arg(long, value_name = "N")]
-    pub(crate) basis: usize,
-
-    /// Coefficient field Z/p; must be a prime below 32768
-    #[arg(long, value_name = "P", default_value_t = 47)]
-    pub(crate) modulus: u32,
-
-    /// Filtration threshold. Sparse input defaults to all listed edges
-    #[arg(long, value_name = "T")]
-    pub(crate) threshold: Option<f64>,
+    #[command(flatten)]
+    pub(crate) selection: PersistentClassCli,
 
     /// Checked integer cocycle rows. This also supports modulus 2
     #[arg(long = "integral-lift", value_name = "FILE")]
@@ -98,20 +96,4 @@ pub(crate) struct PersistentCircularCli {
     /// Largest harmonic solver iteration count
     #[arg(long, value_name = "N", default_value_t = 10_000)]
     pub(crate) max_iterations: usize,
-
-    /// Input or output artifact byte limit
-    #[arg(long, value_name = "BYTES", default_value_t = 1usize << 30)]
-    pub(crate) max_artifact_bytes: usize,
-
-    /// Input format. Inferred when omitted. Sparse is never inferred
-    #[arg(long, value_enum)]
-    pub(crate) format: Option<InputFormat>,
-
-    /// Worker budget for input parsing and persistence reduction
-    #[arg(long, value_name = "N", default_value_t = 1)]
-    pub(crate) threads: usize,
-
-    /// Write a concise JSON summary
-    #[arg(long, value_name = "FILE")]
-    pub(crate) record: Option<PathBuf>,
 }

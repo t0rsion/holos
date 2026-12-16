@@ -1,11 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use crate::linear::{SparseVector, reduce_by_basis, row_rank, rref};
 use crate::{Error, Result, SparseDistanceMatrix};
 
-use super::algebra::{
-    basis_positions, checked_coordinate_vector, coordinates_in_basis, reduce_by_basis, rref,
-};
+use super::algebra::{basis_positions, checked_coordinate_vector, coordinates_in_basis};
 use super::digest::{active_graph_digest, write_hex};
 use super::model::*;
 
@@ -199,16 +198,9 @@ impl CohomologySpace {
                 "cohomology cocycle terms are not canonical".into(),
             ));
         }
-        let positions = self
-            .simplices
-            .iter()
-            .cloned()
-            .enumerate()
-            .map(|(position, simplex)| (simplex, position))
-            .collect::<BTreeMap<_, _>>();
         let mut vector = SparseVector::default();
         for term in terms {
-            let position = positions.get(&term.simplex).copied().ok_or_else(|| {
+            let position = self.simplices.binary_search(&term.simplex).map_err(|_| {
                 Error::InvalidInput("cohomology cocycle uses an inactive simplex".into())
             })?;
             vector.insert(position, term.coefficient);
@@ -352,6 +344,49 @@ impl CohomologySpace {
 }
 
 impl CohomologyRestriction {
+    /// Identifier of the space on the containing active complex.
+    pub fn source_space(&self) -> CohomologySpaceId {
+        self.source_space
+    }
+
+    /// Identifier of the space on the active subcomplex.
+    pub fn target_space(&self) -> CohomologySpaceId {
+        self.target_space
+    }
+
+    /// Cohomology dimension.
+    pub fn dimension(&self) -> usize {
+        self.dimension
+    }
+
+    /// Shared filtration scale.
+    pub fn scale(&self) -> f64 {
+        self.scale
+    }
+
+    /// Prime coefficient modulus.
+    pub fn modulus(&self) -> u32 {
+        self.modulus
+    }
+
+    /// Rank of the restriction map.
+    pub fn rank(&self) -> usize {
+        self.rank
+    }
+
+    /// Map columns in source basis order.
+    ///
+    /// Each image uses the canonical target basis.
+    ///
+    /// ```compile_fail
+    /// fn change_coefficient(restriction: &mut holos_tda::CohomologyRestriction) {
+    ///     restriction.columns()[0].image[0].coefficient = 2;
+    /// }
+    /// ```
+    pub fn columns(&self) -> &[CohomologyMapColumn] {
+        &self.columns
+    }
+
     /// Whether the restriction image contains one target basis class.
     pub fn image_contains(
         &self,
@@ -399,7 +434,7 @@ impl CohomologyRestriction {
         let modulus = self.modulus as u64;
         let image_rank = image.len();
         let subspace_rank = subspace_rows.len();
-        let union_rank = rref(image.into_iter().chain(subspace_rows).collect(), modulus).len();
+        let union_rank = row_rank(image.into_iter().chain(subspace_rows).collect(), modulus);
         image_rank
             .checked_add(subspace_rank)
             .and_then(|sum| sum.checked_sub(union_rank))
@@ -435,6 +470,77 @@ impl CohomologyRestriction {
 }
 
 impl CohomologyRelation {
+    /// Identifier of the old space.
+    pub fn old_space(&self) -> CohomologySpaceId {
+        self.old_space
+    }
+
+    /// Identifier of the new space.
+    pub fn new_space(&self) -> CohomologySpaceId {
+        self.new_space
+    }
+
+    /// Cohomology dimension.
+    pub fn dimension(&self) -> usize {
+        self.dimension
+    }
+
+    /// Shared filtration scale.
+    pub fn scale(&self) -> f64 {
+        self.scale
+    }
+
+    /// Prime coefficient modulus.
+    pub fn modulus(&self) -> u32 {
+        self.modulus
+    }
+
+    /// Dimension of the old space.
+    pub fn old_rank(&self) -> usize {
+        self.old_rank
+    }
+
+    /// Dimension of the new space.
+    pub fn new_rank(&self) -> usize {
+        self.new_rank
+    }
+
+    /// Rank of the old restriction map.
+    pub fn old_image_rank(&self) -> usize {
+        self.old_image_rank
+    }
+
+    /// Rank of the new restriction map.
+    pub fn new_image_rank(&self) -> usize {
+        self.new_image_rank
+    }
+
+    /// Dimension of the kernel of the old restriction map.
+    pub fn old_kernel_rank(&self) -> usize {
+        self.old_kernel_rank
+    }
+
+    /// Dimension of the kernel of the new restriction map.
+    pub fn new_kernel_rank(&self) -> usize {
+        self.new_kernel_rank
+    }
+
+    /// Dimension of the complete relation, including both restriction kernels.
+    pub fn relation_rank(&self) -> usize {
+        self.relation_rank
+    }
+
+    /// Canonical basis of the relation.
+    ///
+    /// ```compile_fail
+    /// fn change_coefficient(relation: &mut holos_tda::CohomologyRelation) {
+    ///     relation.basis()[0].new[0].coefficient = 2;
+    /// }
+    /// ```
+    pub fn basis(&self) -> &[CohomologyRelationVector] {
+        &self.basis
+    }
+
     /// True when the relation is an isomorphism of both spaces.
     pub fn is_isomorphism(&self) -> bool {
         self.relation_rank == self.old_rank

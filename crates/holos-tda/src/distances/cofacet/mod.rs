@@ -30,14 +30,12 @@ pub(super) const INLINE_VERTS: usize = 16;
 
 /// What the solver needs from a distance source. An absent pair reads as +inf.
 pub(crate) trait Distances {
+    const DENSE: bool = false;
     fn len(&self) -> usize;
     fn get(&self, i: usize, j: usize) -> f64;
     /// Threshold to use when the caller gives none.
     fn default_threshold(&self) -> f64;
-    /// The largest distance the source can report between distinct points,
-    /// or +inf when it knows no such limit. A bound at or above it drops
-    /// nothing, so [`Distances::for_each_cofacet_bounded`] raises it to
-    /// infinity.
+    /// The largest edge weight, or infinity if the source has no known bound.
     fn max_distance(&self) -> f64 {
         f64::INFINITY
     }
@@ -96,14 +94,9 @@ pub(crate) trait Distances {
         f: impl FnMut(Cofacet) -> ControlFlow<T>,
     ) -> Option<T> {
         debug_assert!(bound >= simplex.diameter);
-        // A bound no distance reaches drops nothing, and infinity is such a
-        // bound. Raising it there turns the test in the walk into one the
-        // branch predictor always gets right, and it keeps one instance of
-        // the walk at the call site.
-        let mut bound = bound;
         if bound >= self.max_distance() {
             counters::note_vacuous_bound();
-            bound = f64::INFINITY;
+            return self.for_each_cofacet(bt, simplex, verts, dim, upper_only, f);
         }
         self.enumerate_cofacets::<true, T, _>(bt, simplex, verts, dim, upper_only, bound, f)
     }
@@ -122,7 +115,7 @@ pub(crate) trait Distances {
         dim: usize,
         upper_only: bool,
         bound: f64,
-        mut f: F,
+        f: F,
     ) -> Option<T>
     where
         F: FnMut(Cofacet) -> ControlFlow<T>,
@@ -138,38 +131,49 @@ pub(crate) trait Distances {
             }
             Some(d)
         };
-        let mut iter = CofacetIter::new(bt, simplex.index, dim, self.len());
-        if upper_only {
-            while let Some((index, vertex)) = iter.next_upper() {
-                let Some(diameter) = cofacet_diameter(vertex) else {
-                    continue;
-                };
-                let cofacet = Cofacet {
-                    index,
-                    k: 0,
-                    vertex,
-                    diameter,
-                };
-                if let ControlFlow::Break(t) = f(cofacet) {
-                    return Some(t);
-                }
-            }
-        } else {
-            while let Some((index, vertex, k)) = iter.next_all() {
-                let Some(diameter) = cofacet_diameter(vertex) else {
-                    continue;
-                };
-                let cofacet = Cofacet {
-                    index,
-                    k,
-                    vertex,
-                    diameter,
-                };
-                if let ControlFlow::Break(t) = f(cofacet) {
-                    return Some(t);
-                }
+        let iter = CofacetIter::new(bt, simplex.index, dim, self.len());
+        walk_cofacets(iter, upper_only, f, cofacet_diameter)
+    }
+}
+
+// Dense and default sources differ only in how they compute the diameter.
+#[inline]
+fn walk_cofacets<T>(
+    mut iter: CofacetIter<'_>,
+    upper_only: bool,
+    mut f: impl FnMut(Cofacet) -> ControlFlow<T>,
+    cofacet_diameter: impl Fn(usize) -> Option<f64>,
+) -> Option<T> {
+    if upper_only {
+        while let Some((index, vertex)) = iter.next_upper() {
+            let Some(diameter) = cofacet_diameter(vertex) else {
+                continue;
+            };
+            let cofacet = Cofacet {
+                index,
+                k: 0,
+                vertex,
+                diameter,
+            };
+            if let ControlFlow::Break(t) = f(cofacet) {
+                return Some(t);
             }
         }
-        None
+    } else {
+        while let Some((index, vertex, k)) = iter.next_all() {
+            let Some(diameter) = cofacet_diameter(vertex) else {
+                continue;
+            };
+            let cofacet = Cofacet {
+                index,
+                k,
+                vertex,
+                diameter,
+            };
+            if let ControlFlow::Break(t) = f(cofacet) {
+                return Some(t);
+            }
+        }
     }
+    None
 }

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use crate::linear::SparseVector;
 
 /// Resource limits for fixed-scale cohomology and relations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,34 +116,31 @@ pub struct CohomologyRelationVector {
 }
 
 /// Exact relation between two fixed-scale cohomology spaces.
+///
+/// [`crate::cohomology_relation`] computes the basis and ranks from the two
+/// restrictions to the common subcomplex. They stay fixed across calls to
+/// [`crate::cohomology_continuation`].
+///
+/// ```compile_fail
+/// fn change_relation(relation: &mut holos_tda::CohomologyRelation) {
+///     relation.basis[0].old.clear();
+/// }
+/// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct CohomologyRelation {
-    /// Old space identifier.
-    pub old_space: CohomologySpaceId,
-    /// New space identifier.
-    pub new_space: CohomologySpaceId,
-    /// Cohomology dimension.
-    pub dimension: usize,
-    /// Shared filtration scale.
-    pub scale: f64,
-    /// Prime coefficient modulus.
-    pub modulus: u32,
-    /// Old space rank.
-    pub old_rank: usize,
-    /// New space rank.
-    pub new_rank: usize,
-    /// Rank of the old restriction image.
-    pub old_image_rank: usize,
-    /// Rank of the new restriction image.
-    pub new_image_rank: usize,
-    /// Dimension of the old restriction kernel.
-    pub old_kernel_rank: usize,
-    /// Dimension of the new restriction kernel.
-    pub new_kernel_rank: usize,
-    /// Dimension of the complete relation.
-    pub relation_rank: usize,
-    /// Canonical basis for the relation.
-    pub basis: Vec<CohomologyRelationVector>,
+    pub(super) old_space: CohomologySpaceId,
+    pub(super) new_space: CohomologySpaceId,
+    pub(super) dimension: usize,
+    pub(super) scale: f64,
+    pub(super) modulus: u32,
+    pub(super) old_rank: usize,
+    pub(super) new_rank: usize,
+    pub(super) old_image_rank: usize,
+    pub(super) new_image_rank: usize,
+    pub(super) old_kernel_rank: usize,
+    pub(super) new_kernel_rank: usize,
+    pub(super) relation_rank: usize,
+    pub(super) basis: Vec<CohomologyRelationVector>,
 }
 
 /// Outcome of continuing one exact class through a common subcomplex.
@@ -199,23 +196,21 @@ pub struct CohomologyMapColumn {
 }
 
 /// Exact cohomology map induced by inclusion of an active subcomplex.
+///
+/// The columns and rank from [`crate::cohomology_restriction`] are read-only.
+///
+/// ```compile_fail
+/// fn change_restriction(restriction: &mut holos_tda::CohomologyRestriction) {
+///     restriction.columns[0].image.clear();
+/// }
+/// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct CohomologyRestriction {
-    /// Space on the containing active complex.
-    pub source_space: CohomologySpaceId,
-    /// Space on the active subcomplex.
-    pub target_space: CohomologySpaceId,
-    /// Cohomology dimension.
-    pub dimension: usize,
-    /// Shared filtration scale.
-    pub scale: f64,
-    /// Prime coefficient modulus.
-    pub modulus: u32,
-    /// Rank of the restriction map.
-    pub rank: usize,
-    /// Map columns in source basis order.
-    pub columns: Vec<CohomologyMapColumn>,
+    pub(super) source_space: CohomologySpaceId,
+    pub(super) target_space: CohomologySpaceId,
+    pub(super) dimension: usize,
+    pub(super) scale: f64,
+    pub(super) modulus: u32,
+    pub(super) rank: usize,
+    pub(super) columns: Vec<CohomologyMapColumn>,
 }
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct SparseVector(pub(crate) BTreeMap<usize, u32>);

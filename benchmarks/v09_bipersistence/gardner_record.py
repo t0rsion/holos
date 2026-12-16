@@ -152,7 +152,7 @@ def render_record(
     lines.extend(
         [
             "",
-            "The density relaxation from minimum degree 10 to 0 makes both extension fibers ambiguous at the first two scales. At the terminal scale, both selected classes have unique extensions. Holos emits coordinates only for unique fibers.",
+            "At the first scale, lowering the minimum degree from 10 to 0 changes the extension from unique to ambiguous. At the second scale it is ambiguous for both degrees. At the last scale it is unique for both. Holos computes coordinates only for unique extensions.",
             "",
             "## Checked execution",
             "",

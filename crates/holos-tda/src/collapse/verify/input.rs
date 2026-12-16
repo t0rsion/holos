@@ -16,15 +16,7 @@ pub fn verify_dense(
 ) -> Result<(), VerifyError> {
     let n = dist.len();
     let resolved = resolve_threshold(threshold, || dist.enclosing_radius())?;
-    let mut edges = Vec::new();
-    for u in 0..n {
-        for v in (u + 1)..n {
-            let d = dist.get(u, v);
-            if d.is_finite() && d <= resolved {
-                edges.push((u, v, d));
-            }
-        }
-    }
+    let edges = dense_edges(dist, resolved);
     verify_common(
         n,
         threshold,
@@ -45,10 +37,7 @@ pub fn verify_sparse(
 ) -> Result<(), VerifyError> {
     let n = dist.len();
     let resolved = resolve_threshold(threshold, || f64::INFINITY)?;
-    let edges: Vec<(usize, usize, f64)> = dist
-        .edges()
-        .filter(|&(_, _, d)| d.is_finite() && d <= resolved)
-        .collect();
+    let edges = sparse_edges(dist, resolved);
     verify_common(
         n,
         threshold,
@@ -70,15 +59,7 @@ pub fn verify_dense_artifact(
 ) -> Result<(), VerifyError> {
     let n = dist.len();
     let resolved = resolve_threshold(threshold, || dist.enclosing_radius())?;
-    let mut edges = Vec::new();
-    for u in 0..n {
-        for v in (u + 1)..n {
-            let d = dist.get(u, v);
-            if d.is_finite() && d <= resolved {
-                edges.push((u, v, d));
-            }
-        }
-    }
+    let edges = dense_edges(dist, resolved);
     check_bindings(n, &edges, artifact)?;
     verify_common(
         n,
@@ -101,10 +82,7 @@ pub fn verify_sparse_artifact(
 ) -> Result<(), VerifyError> {
     let n = dist.len();
     let resolved = resolve_threshold(threshold, || f64::INFINITY)?;
-    let edges: Vec<_> = dist
-        .edges()
-        .filter(|&(_, _, d)| d.is_finite() && d <= resolved)
-        .collect();
+    let edges = sparse_edges(dist, resolved);
     check_bindings(n, &edges, artifact)?;
     verify_common(
         n,
@@ -135,6 +113,26 @@ fn check_bindings(
         ));
     }
     Ok(())
+}
+
+fn dense_edges(dist: &DistanceMatrix, resolved: f64) -> Vec<(usize, usize, f64)> {
+    let n = dist.len();
+    let mut edges = Vec::new();
+    for u in 0..n {
+        for v in (u + 1)..n {
+            let d = dist.get(u, v);
+            if d.is_finite() && d <= resolved {
+                edges.push((u, v, d));
+            }
+        }
+    }
+    edges
+}
+
+fn sparse_edges(dist: &SparseDistanceMatrix, resolved: f64) -> Vec<(usize, usize, f64)> {
+    dist.edges()
+        .filter(|&(_, _, d)| d.is_finite() && d <= resolved)
+        .collect()
 }
 
 fn resolve_threshold(

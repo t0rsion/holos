@@ -2,10 +2,25 @@
 
 mod columns;
 mod complex;
-mod repair;
 
-pub(super) use columns::{
-    SparseColumn, reduce_with_basis, reduce_with_prefix, valid_reduction_prefix_len,
-};
-pub(super) use complex::{FilteredComplex, FilteredTriangle};
-pub(super) use repair::{DimensionRepair, reindex_change_columns, reindexed_prefix_candidates};
+use super::model::{CertificateError, CertificateResult};
+pub(super) use columns::{Keep, reduce_columns};
+pub(crate) use columns::{SparseColumn, reduce_with_basis};
+pub(super) use complex::{BoundaryMatrix, FilteredComplex};
+
+pub(crate) fn add_matrix_terms(
+    total: &mut usize,
+    count: usize,
+    maximum: usize,
+    label: &str,
+) -> CertificateResult<()> {
+    *total = total
+        .checked_add(count)
+        .ok_or_else(|| CertificateError::new("certificate term count overflows usize"))?;
+    if *total > maximum {
+        return Err(CertificateError::new(format!(
+            "{total} {label} terms exceed the limit {maximum}"
+        )));
+    }
+    Ok(())
+}

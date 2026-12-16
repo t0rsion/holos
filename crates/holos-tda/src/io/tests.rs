@@ -63,6 +63,73 @@ fn point_cloud_mixed_separators() {
     assert_eq!(points, vec![vec![0.0, 1.0], vec![2.0, 3.0], vec![4.0, 5.0]]);
 }
 
+#[cfg(feature = "cli")]
+#[test]
+fn flat_point_reader_matches_nested_rows() {
+    for text in [
+        "",
+        " # header\r\n,,\n",
+        "-0, 1e-320, \r\n,,\n2.5\u{a0}4.0\n6 7",
+        "NaN 2\n",
+        "inf 2\n3 4 5\n",
+        "1e400 2\n3,,oops\n",
+        "NaN 2\n3,,4\n",
+    ] {
+        let file = TempFile::new("pc_flat.csv", text);
+        let nested = read_point_cloud(file.path(), 1)
+            .and_then(|rows| crate::distances::FlatPoints::flatten(&rows));
+        let flat = read_flat_point_cloud(file.path(), 4);
+        match (nested, flat) {
+            (Ok(a), Ok(b)) => {
+                assert_eq!((a.len(), a.dimensions()), (b.len(), b.dimensions()));
+                assert!(
+                    a.data()
+                        .iter()
+                        .zip(b.data())
+                        .all(|(x, y)| x.to_bits() == y.to_bits())
+                );
+            }
+            (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string()),
+            _ => panic!("point readers disagree on {text:?}"),
+        }
+    }
+}
+
+#[cfg(feature = "cli")]
+#[test]
+fn flat_point_chunks_keep_file_order_and_width_across_windows() {
+    for workers in [1, 4] {
+        let mut sink = PointSink::<f64>::new(workers);
+        sink.parse.min_bytes = 0;
+        let mut first = 1;
+        for text in ["# header\n,,\n", "1,2\n3 4\n", "\n5\t6\n7 8,\n"] {
+            first += sink.window("t", first, text).unwrap();
+        }
+        assert_eq!(sink.points, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+        let err = sink.window("t", first, "#\n1 2 3\n4 bad").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "invalid input: t:9: point has 3 coordinates, expected 2"
+        );
+    }
+}
+
+#[cfg(feature = "cli")]
+#[test]
+fn flat_point_chunks_report_the_first_error_in_file_order() {
+    for text in [
+        "1 2\n3 4\n5 6 7\n8 bad\n",
+        "1 2\n3 4\n5,,7\n8 9 10\n",
+        "1 2\n3 4\n# empty\n5 bad 7\n8,,9\n",
+    ] {
+        let expected = parse_point_cloud("t", text, 1).unwrap_err();
+        let mut sink = PointSink::<f64>::new(4);
+        sink.parse.min_bytes = 0;
+        let error = sink.window("t", 1, text).unwrap_err();
+        assert_eq!(error.to_string(), expected.to_string());
+    }
+}
+
 #[test]
 fn point_cloud_skips_comments_and_blanks() {
     let f = TempFile::new(
@@ -292,10 +359,30 @@ fn chunked_condensed_accepts_the_serial_grammar() {
 
 #[test]
 fn chunked_point_cloud_accepts_the_serial_grammar() {
-    let text = "# comment\r\n1.0, 2.0\r\n\r\n3.0\u{a0}4.0\n   \n\t,\n5.0 6.0";
+    let text = "# comment\r\n1.0 , 2.0, \r\n\r\n3.0\u{a0}4.0\n   \n\t,\n5.0 6.0,";
     let serial = parse_point_cloud_in("t", text, 1).unwrap();
     assert_eq!(serial, vec![vec![1.0, 2.0], vec![3.0, 4.0], vec![5.0, 6.0]]);
     assert_eq!(parse_point_cloud_in("t", text, 4).unwrap(), serial);
+}
+
+#[test]
+fn chunked_point_cloud_rejects_missing_coordinates() {
+    for row in ["0,,0", ",1,0", "0, \u{a0},1", "0,1,,"] {
+        let text = lines_with(20, row);
+        for workers in [1, 4] {
+            let err = parse_point_cloud_in("t", &text, workers).unwrap_err();
+            assert_eq!(err.to_string(), "invalid input: t:20: missing coordinate");
+        }
+    }
+}
+
+#[test]
+fn point_cloud_reports_a_bad_number_before_a_missing_coordinate() {
+    let err = parse_point_cloud("t", "0,,oops", 1).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "invalid input: t:1: not a number: \"oops\""
+    );
 }
 
 #[test]
@@ -475,4 +562,13 @@ fn newline_count_matches_the_scalar_count() {
     assert_eq!(count_newlines(&[0x0b; 16]), 0);
     assert_eq!(count_newlines(&[0x8a; 16]), 0);
     assert_eq!(count_newlines(&[0x0a; 16]), 16);
+}
+
+#[test]
+fn a_large_worker_budget_does_not_reserve_a_chunk_per_worker() {
+    let text = "1\n".repeat(MIN_PARALLEL_BYTES / 2);
+    assert_eq!(
+        parse_condensed("matrix", &text, usize::MAX).unwrap().len(),
+        text.len() / 2
+    );
 }

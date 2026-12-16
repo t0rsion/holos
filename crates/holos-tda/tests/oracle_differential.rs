@@ -5,8 +5,7 @@
 use holos_tda::collapse::{CollapsedRips, collapse_dense};
 use holos_tda::oracle::{rips_persistence_oracle, rips_persistence_oracle_mod};
 use holos_tda::{
-    CollapseSchedule, Diagram, DistanceMatrix, Engine, RipsParams, rips_persistence,
-    rips_persistence_sparse,
+    Diagram, DistanceMatrix, Engine, RipsParams, rips_persistence, rips_persistence_sparse,
 };
 
 struct Rng(u64);
@@ -157,17 +156,11 @@ fn sweep_one_matrix(mask: u32, modulus: u32) {
     // Bit 3 of the toggle mask asks for a collapse that depends on neither
     // the dimension nor the other toggles, so all 32 arms that set it want
     // the same reduced graph. Collapse once and reduce that graph per arm.
-    // The full-toggle arm of each dimension runs the pipeline instead, one
-    // schedule per dimension, which keeps the collapse-and-solve wiring and
-    // the schedule dispatch under test.
+    // The full-toggle arm of each dimension runs the pipeline instead, which
+    // keeps the collapse-and-solve wiring under test.
     let collapsed = collapse_dense(&dist, None).unwrap();
-    let schedules = [
-        (CollapseSchedule::Serial, 1),
-        (CollapseSchedule::Ordered, 2),
-        (CollapseSchedule::Rounds, 2),
-        (CollapseSchedule::Adaptive, 2),
-    ];
-    for (max_dim, &(schedule, threads)) in schedules.iter().enumerate() {
+    let thread_counts = [1, 2, 2, 2];
+    for (max_dim, &threads) in thread_counts.iter().enumerate() {
         let expected: Vec<_> = full
             .iter()
             .copied()
@@ -185,7 +178,7 @@ fn sweep_one_matrix(mask: u32, modulus: u32) {
                 rips_persistence(&dist, &params).unwrap()
             } else if bits == 0b1111 {
                 params.threads = threads;
-                params = params.with_collapse_schedule(schedule);
+                params = params.with_edge_collapse();
                 rips_persistence(&dist, &params).unwrap()
             } else {
                 solve_collapsed(&collapsed, &params)
@@ -373,5 +366,53 @@ fn optimization_toggles_never_change_the_diagram() {
                 );
             }
         }
+    }
+}
+
+// Randomize the filtration and vertex order of a suspended theta graph.
+// The edges (4,5) and (5,6) identify two pairs of paths in the theta graph.
+fn random_suspension(rng: &mut Rng) -> DistanceMatrix {
+    let mut order: Vec<_> = (0..16).collect();
+    for i in 1..order.len() {
+        order.swap(i, rng.below(i + 1));
+    }
+    let mut data = vec![f64::INFINITY; 16 * 15 / 2];
+    let mut add = |u: usize, v: usize, d| {
+        let (a, b) = (order[u], order[v]);
+        let hi = a.max(b);
+        data[hi * (hi - 1) / 2 + a.min(b)] = d;
+    };
+    for u in 0..4 {
+        let start = if u < 2 { 2 } else { 4 };
+        for v in start..7 {
+            add(u, v, rng.below(4) as f64);
+        }
+    }
+    for u in 7..16 {
+        for v in 7..u {
+            add(u, v, 4.0);
+        }
+    }
+    add(4, 5, 4.0);
+    add(5, 6, 5.0);
+    DistanceMatrix::from_condensed(data).unwrap()
+}
+
+#[test]
+fn two_cavities_with_tied_weights_match_the_boundary_matrix() {
+    let mut rng = Rng::new(0xf2_0123);
+    for mask in 0..64 {
+        let dist = random_suspension(&mut rng);
+        let mut params = RipsParams::new(2)
+            .with_threshold(5.0)
+            .with_threads(1 + (mask / 8) % 2);
+        params.use_apparent_pairs = mask & 1 != 0;
+        params.use_clearing = mask & 2 != 0;
+        params.use_emergent_pairs = mask & 4 != 0;
+        let expected = rips_persistence_oracle(&dist, 2, params.threshold);
+        let dense = rips_persistence(&dist, &params).unwrap();
+        let sparse = rips_persistence_sparse(&dist.to_sparse_at(5.0).unwrap(), &params).unwrap();
+        assert_same_diagram(&dense, &expected);
+        assert_same_diagram(&sparse, &expected);
     }
 }

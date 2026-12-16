@@ -4,12 +4,12 @@ mod verify;
 mod wire;
 
 pub(crate) use linear::{
-    check_integer_triangle_closure, check_reduction, component_roots, integral_divisibility,
-    relative_residual,
+    CheckedPotential, check_integer_triangle_closure, check_reduction, verify_harmonic_claim,
 };
 
 pub use model::{
     CircularProofLimits, VerifiedCircularContinuationKind, VerifiedCircularCoordinate,
+    VerifiedCircularPhases, VerifiedPhases,
 };
 
 use crate::ProofError;
@@ -29,36 +29,56 @@ pub fn verify_circular_coordinate(
     bytes: &[u8],
     limits: CircularProofLimits,
 ) -> Result<VerifiedCircularCoordinate, ProofError> {
+    verify_circular_coordinate_with_phases(bytes, limits).map(|checked| checked.summary)
+}
+
+/// Verify a `HOLOSCC` artifact and return the phases for each checked coordinate.
+///
+/// The checks match [`verify_circular_coordinate`]. If the proof includes
+/// a continuation, both states must pass before the checker returns any phases.
+pub fn verify_circular_coordinate_with_phases(
+    bytes: &[u8],
+    limits: CircularProofLimits,
+) -> Result<VerifiedCircularPhases, ProofError> {
     limits.validate()?;
-    let claim = wire::decode_claim(bytes, limits)?;
-    let checked = claim
-        .states
-        .iter()
-        .map(|state| verify::verify_state(state, &claim, limits))
-        .collect::<Result<Vec<_>, _>>()?;
-    let continuation = verify::verify_continuation(&claim, &checked, limits)?;
-    let relative_residuals = checked
-        .iter()
-        .filter_map(|state| state.relative_residual)
-        .collect::<Vec<_>>();
-    Ok(VerifiedCircularCoordinate {
+    let mut claim = wire::decode_claim(bytes, limits)?;
+    let (space, source) = verify::verify_source(&claim, limits)?;
+    let mut summary = VerifiedCircularCoordinate {
         modulus: claim.modulus,
         scale: claim.scale,
         tolerance: claim.tolerance,
-        states: claim.states.len(),
-        coordinates: relative_residuals.len(),
-        edges: claim.states.iter().map(|state| state.edges.len()).sum(),
-        max_relative_residual: relative_residuals.into_iter().fold(0.0, f64::max),
-        divisibilities: checked
-            .iter()
-            .filter_map(|state| state.divisibility)
-            .collect(),
-        continuation,
-        ambiguity_rank: claim
-            .continuation
-            .as_ref()
-            .map(|value| value.ambiguity.len())
-            .unwrap_or(0),
+        states: 1,
+        coordinates: 1,
+        edges: claim.graph.edges.len(),
+        max_relative_residual: source.relative_residual,
+        divisibilities: vec![claim.coordinate.divisibility],
+        continuation: None,
+        ambiguity_rank: 0,
+    };
+    let mut continued = None;
+    if let Some(next) = claim.continuation.take() {
+        let checked = verify::verify_continuation(&claim, &space, &next, limits)?;
+        summary.states = 2;
+        summary.edges += next.graph.edges.len();
+        summary.continuation = Some(next.kind);
+        summary.ambiguity_rank = next.ambiguity.len();
+        if let Some((coordinate, target)) = next.coordinate.zip(checked) {
+            summary.coordinates = 2;
+            summary.max_relative_residual = source.relative_residual.max(target.relative_residual);
+            summary.divisibilities.push(coordinate.divisibility);
+            continued = Some(VerifiedPhases {
+                potential: coordinate.potential,
+                roots: target.roots,
+            });
+        }
+    }
+    Ok(VerifiedCircularPhases {
+        summary,
+        source: VerifiedPhases {
+            potential: claim.coordinate.potential,
+            roots: source.roots,
+        },
+        continued,
     })
 }
 
@@ -73,24 +93,20 @@ pub(crate) fn verify_single_binding(
 ) -> Result<VerifiedCircularBinding, ProofError> {
     limits.validate()?;
     let claim = wire::decode_claim(bytes, limits)?;
-    if claim.states.len() != 1 || claim.continuation.is_some() {
+    if claim.continuation.is_some() {
         return Err(ProofError::new(
             "a circular-family entry needs one coordinate state",
         ));
     }
-    verify::verify_state(&claim.states[0], &claim, limits)?;
-    let coordinate = claim.states[0]
-        .coordinate
-        .as_ref()
-        .ok_or_else(|| ProofError::new("a circular-family entry has no coordinate"))?;
+    verify::verify_source(&claim, limits)?;
     Ok(VerifiedCircularBinding {
-        vertex_count: claim.states[0].vertex_count,
-        edges: claim.states[0].edges.clone(),
+        vertex_count: claim.graph.vertex_count,
+        edges: claim.graph.edges,
         modulus: claim.modulus,
         scale: claim.scale,
         tolerance: claim.tolerance,
-        space: coordinate.space,
-        class: coordinate.class.clone(),
+        space: claim.coordinate.space,
+        class: claim.coordinate.class,
     })
 }
 

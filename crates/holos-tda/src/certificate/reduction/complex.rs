@@ -1,11 +1,12 @@
 //! Filtered edge and triangle complexes for certificate reduction.
 
+use std::cmp::Ordering;
+
 use rustc_hash::FxHashMap;
 
 use crate::SparseDistanceMatrix;
 
 use super::super::model::{CertificateError, CertificateLimits, CertificateResult};
-use super::super::verify::{edge_rank, triangle_rank};
 use super::columns::SparseColumn;
 
 #[derive(Debug, Clone, Copy)]
@@ -16,8 +17,30 @@ pub(crate) struct FilteredEdge {
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct FilteredTriangle {
-    pub(crate) vertices: [usize; 3],
+    // Faces opposite u, v, and w in that order, with u < v < w.
+    rows: [usize; 3],
     pub(crate) value: f64,
+}
+
+impl FilteredTriangle {
+    pub(in crate::certificate) fn vertices(self, edges: &[FilteredEdge]) -> [usize; 3] {
+        let [vw, uw, uv] = self.rows;
+        let [u, v] = edges[uv].vertices;
+        let w = edges[vw].vertices[1];
+        debug_assert_eq!(edges[uw].vertices, [u, w]);
+        [u, v, w]
+    }
+
+    fn compare(self, other: Self, edges: &[FilteredEdge]) -> Ordering {
+        self.value
+            .total_cmp(&other.value)
+            .then_with(|| reverse_colex(self.vertices(edges), other.vertices(edges)))
+    }
+}
+
+// At equal weights, larger combinatorial ranks enter first.
+fn reverse_colex<const N: usize>(a: [usize; N], b: [usize; N]) -> Ordering {
+    b.iter().rev().cmp(a.iter().rev())
 }
 
 pub(crate) struct FilteredComplex {
@@ -27,7 +50,53 @@ pub(crate) struct FilteredComplex {
     pub(crate) edge_rows: FxHashMap<(usize, usize), usize>,
 }
 
+pub(in crate::certificate) struct BoundaryMatrix<'a, const N: usize> {
+    pub(in crate::certificate) label: &'static str,
+    pub(in crate::certificate) count: usize,
+    pub(in crate::certificate) row_count: usize,
+    pub(in crate::certificate) modulus: u32,
+    complex: &'a FilteredComplex,
+    rows: fn(&FilteredComplex, usize, u64) -> [(usize, u64); N],
+}
+
+impl<const N: usize> BoundaryMatrix<'_, N> {
+    pub(in crate::certificate) fn boundary(&self, index: usize) -> [(usize, u64); N] {
+        (self.rows)(self.complex, index, u64::from(self.modulus))
+    }
+
+    pub(in crate::certificate) fn columns(&self) -> impl ExactSizeIterator<Item = SparseColumn> {
+        (0..self.count).map(move |index| {
+            let mut column = SparseColumn::with_capacity(N);
+            for (row, coefficient) in self.boundary(index) {
+                column.insert(row, coefficient);
+            }
+            column
+        })
+    }
+}
+
 impl FilteredComplex {
+    fn triangle(&self, [u, v, w]: [usize; 3]) -> Option<FilteredTriangle> {
+        let rows = [
+            *self.edge_rows.get(&(v, w))?,
+            *self.edge_rows.get(&(u, w))?,
+            *self.edge_rows.get(&(u, v))?,
+        ];
+        let [a, b, c] = rows.map(|i| self.edges[i].value);
+        Some(FilteredTriangle {
+            rows,
+            value: a.max(b).max(c),
+        })
+    }
+
+    pub(crate) fn triangle_position(&self, vertices: [usize; 3]) -> Option<usize> {
+        // Search by the actual filtration value before checking the claimed death.
+        let target = self.triangle(vertices)?;
+        self.triangles
+            .binary_search_by(|triangle| triangle.compare(target, &self.edges))
+            .ok()
+    }
+
     pub(crate) fn build(
         input: &SparseDistanceMatrix,
         threshold: f64,
@@ -39,41 +108,64 @@ impl FilteredComplex {
             .enumerate()
             .map(|(index, edge)| ((edge.vertices[0], edge.vertices[1]), index))
             .collect();
-        let triangles = filtered_triangles(input, &edges, limits.max_triangles)?;
-        Ok(Self {
+        let mut complex = Self {
             vertex_count: input.len(),
             edges,
-            triangles,
+            triangles: Vec::new(),
             edge_rows,
-        })
+        };
+        complex.build_triangles(limits.max_triangles)?;
+        Ok(complex)
     }
 
-    pub(crate) fn edge_boundaries(&self, modulus: u32) -> Vec<SparseColumn> {
-        let modulus = modulus as u64;
-        self.edges
-            .iter()
-            .map(|edge| {
-                let mut column = SparseColumn::default();
-                column.insert(edge.vertices[0], modulus - 1);
-                column.insert(edge.vertices[1], 1);
-                column
-            })
-            .collect()
-    }
-
-    pub(crate) fn triangle_boundaries(&self, modulus: u32) -> Vec<SparseColumn> {
-        let modulus = modulus as u64;
+    fn build_triangles(&mut self, maximum: usize) -> CertificateResult<()> {
+        let upper = upper_adjacency(self.vertex_count, &self.edges);
+        for vertices in crate::distances::triangles(&upper) {
+            if self.triangles.len() == maximum {
+                return Err(CertificateError::new(format!(
+                    "triangle count exceeds the limit {maximum}"
+                )));
+            }
+            let triangle = self
+                .triangle(vertices)
+                .expect("all three edges are in the adjacency");
+            self.triangles.push(triangle);
+        }
+        drop(upper);
         self.triangles
-            .iter()
-            .map(|triangle| {
-                let [u, v, w] = triangle.vertices;
-                let mut column = SparseColumn::default();
-                column.insert(self.edge_rows[&(v, w)], 1);
-                column.insert(self.edge_rows[&(u, w)], modulus - 1);
-                column.insert(self.edge_rows[&(u, v)], 1);
-                column
-            })
-            .collect()
+            .sort_unstable_by(|a, b| a.compare(*b, &self.edges));
+        Ok(())
+    }
+
+    pub(in crate::certificate) fn edge_boundaries(&self, modulus: u32) -> BoundaryMatrix<'_, 2> {
+        BoundaryMatrix {
+            label: "edge",
+            count: self.edges.len(),
+            row_count: self.vertex_count,
+            modulus,
+            complex: self,
+            rows: |complex, index, p| {
+                let [u, v] = complex.edges[index].vertices;
+                [(u, p - 1), (v, 1)]
+            },
+        }
+    }
+
+    pub(in crate::certificate) fn triangle_boundaries(
+        &self,
+        modulus: u32,
+    ) -> BoundaryMatrix<'_, 3> {
+        BoundaryMatrix {
+            label: "triangle",
+            count: self.triangles.len(),
+            row_count: self.edges.len(),
+            modulus,
+            complex: self,
+            rows: |complex, index, p| {
+                let [vw, uw, uv] = complex.triangles[index].rows;
+                [(vw, 1), (uw, p - 1), (uv, 1)]
+            },
+        }
     }
 }
 
@@ -96,10 +188,10 @@ fn filtered_edges(
             edges.len()
         )));
     }
-    edges.sort_by(|a, b| {
+    edges.sort_unstable_by(|a, b| {
         a.value
             .total_cmp(&b.value)
-            .then_with(|| edge_rank(b.vertices).cmp(&edge_rank(a.vertices)))
+            .then_with(|| reverse_colex(a.vertices, b.vertices))
     });
     Ok(edges)
 }
@@ -113,68 +205,4 @@ fn upper_adjacency(vertex_count: usize, edges: &[FilteredEdge]) -> Vec<Vec<usize
         neighbors.sort_unstable();
     }
     upper
-}
-
-fn filtered_triangles(
-    input: &SparseDistanceMatrix,
-    edges: &[FilteredEdge],
-    maximum: usize,
-) -> CertificateResult<Vec<FilteredTriangle>> {
-    let upper = upper_adjacency(input.len(), edges);
-    let mut triangles = Vec::new();
-    for u in 0..input.len() {
-        for &v in &upper[u] {
-            append_edge_triangles(input, &upper, u, v, maximum, &mut triangles)?;
-        }
-    }
-    triangles.sort_by(|a, b| {
-        a.value
-            .total_cmp(&b.value)
-            .then_with(|| triangle_rank(b.vertices).cmp(&triangle_rank(a.vertices)))
-    });
-    Ok(triangles)
-}
-
-fn append_edge_triangles(
-    input: &SparseDistanceMatrix,
-    upper: &[Vec<usize>],
-    u: usize,
-    v: usize,
-    maximum: usize,
-    triangles: &mut Vec<FilteredTriangle>,
-) -> CertificateResult<()> {
-    let mut a = upper[u].partition_point(|&w| w <= v);
-    let mut b = upper[v].partition_point(|&w| w <= v);
-    while a < upper[u].len() && b < upper[v].len() {
-        match upper[u][a].cmp(&upper[v][b]) {
-            std::cmp::Ordering::Less => a += 1,
-            std::cmp::Ordering::Greater => b += 1,
-            std::cmp::Ordering::Equal => {
-                append_triangle(input, u, v, upper[u][a], maximum, triangles)?;
-                a += 1;
-                b += 1;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn append_triangle(
-    input: &SparseDistanceMatrix,
-    u: usize,
-    v: usize,
-    w: usize,
-    maximum: usize,
-    triangles: &mut Vec<FilteredTriangle>,
-) -> CertificateResult<()> {
-    triangles.push(FilteredTriangle {
-        vertices: [u, v, w],
-        value: input.get(u, v).max(input.get(u, w)).max(input.get(v, w)),
-    });
-    if triangles.len() > maximum {
-        return Err(CertificateError::new(format!(
-            "triangle count exceeds the limit {maximum}"
-        )));
-    }
-    Ok(())
 }

@@ -2,16 +2,16 @@ use crate::{Result, SparseDistanceMatrix};
 
 use super::FactorizationSummary;
 
-#[derive(Clone)]
 pub(super) struct TerminalEdge {
     pub(super) u: usize,
     pub(super) v: usize,
-    value: f64,
+    pub(super) value: f64,
 }
 
 pub(super) struct Decomposition {
     pub(super) edges: Vec<TerminalEdge>,
     pub(super) blocks: Vec<Vec<usize>>,
+    pub(super) components: usize,
     pub(super) summary: FactorizationSummary,
 }
 
@@ -22,54 +22,42 @@ pub(super) fn decompose(matrix: &SparseDistanceMatrix, threshold: f64) -> Decomp
         .map(|(u, v, value)| TerminalEdge { u, v, value })
         .collect();
     let mut adjacency = vec![Vec::<(usize, usize)>::new(); matrix.len()];
+    // Edges arrive by lower endpoint, then higher endpoint. Each list gets
+    // its lower neighbors first, then its higher neighbors, both in order.
     for (edge, item) in edges.iter().enumerate() {
         adjacency[item.u].push((item.v, edge));
         adjacency[item.v].push((item.u, edge));
     }
-    for neighbors in &mut adjacency {
-        neighbors.sort_unstable();
-    }
-    let mut blocks = edge_blocks(&adjacency, &edges);
-    for block in &mut blocks {
-        block.sort_unstable();
-    }
-    blocks.sort_unstable();
+    let (blocks, components) = BlockSearch::new(&adjacency).run();
 
     let mut cyclic_blocks = 0usize;
-    let mut bridge_edges = 0usize;
     let mut cyclic_edges = 0usize;
     let mut largest = 0usize;
     for block in &blocks {
-        if block_is_cyclic(block, &edges) {
+        // A tree with more than one edge has a cut vertex and cannot be a block.
+        if block.len() > 1 {
             cyclic_blocks += 1;
             cyclic_edges += block.len();
             largest = largest.max(block.len());
-        } else {
-            debug_assert_eq!(block.len(), 1);
-            bridge_edges += 1;
         }
     }
     let summary = FactorizationSummary {
         blocks: blocks.len(),
         cyclic_blocks,
-        bridge_edges,
+        bridge_edges: blocks.len() - cyclic_blocks,
         cyclic_edges,
         largest_cyclic_block_edges: largest,
     };
     Decomposition {
         edges,
         blocks,
+        components,
         summary,
     }
 }
 
-fn edge_blocks(adjacency: &[Vec<(usize, usize)>], edges: &[TerminalEdge]) -> Vec<Vec<usize>> {
-    BlockSearch::new(adjacency, edges).run()
-}
-
 struct BlockSearch<'a> {
     adjacency: &'a [Vec<(usize, usize)>],
-    edges: &'a [TerminalEdge],
     discovered: Vec<usize>,
     low: Vec<usize>,
     next: Vec<usize>,
@@ -81,11 +69,10 @@ struct BlockSearch<'a> {
 }
 
 impl<'a> BlockSearch<'a> {
-    fn new(adjacency: &'a [Vec<(usize, usize)>], edges: &'a [TerminalEdge]) -> Self {
+    fn new(adjacency: &'a [Vec<(usize, usize)>]) -> Self {
         let count = adjacency.len();
         Self {
             adjacency,
-            edges,
             discovered: vec![usize::MAX; count],
             low: vec![0; count],
             next: vec![0; count],
@@ -97,21 +84,26 @@ impl<'a> BlockSearch<'a> {
         }
     }
 
-    fn run(mut self) -> Vec<Vec<usize>> {
+    fn run(mut self) -> (Vec<Vec<usize>>, usize) {
+        let mut components = 0;
         for root in 0..self.adjacency.len() {
-            if self.discovered[root] == usize::MAX && !self.adjacency[root].is_empty() {
-                self.start_root(root);
+            if self.discovered[root] != usize::MAX {
+                continue;
+            }
+            components += 1;
+            if !self.adjacency[root].is_empty() {
+                self.discover(root);
                 self.walk_root();
             }
         }
-        self.blocks
+        (self.blocks, components)
     }
 
-    fn start_root(&mut self, root: usize) {
-        self.discovered[root] = self.time;
-        self.low[root] = self.time;
+    fn discover(&mut self, vertex: usize) {
+        self.discovered[vertex] = self.time;
+        self.low[vertex] = self.time;
         self.time += 1;
-        self.path.push(root);
+        self.path.push(vertex);
     }
 
     fn walk_root(&mut self) {
@@ -134,10 +126,7 @@ impl<'a> BlockSearch<'a> {
         if self.discovered[neighbor] == usize::MAX {
             self.parent_edge[neighbor] = edge;
             self.edge_stack.push(edge);
-            self.discovered[neighbor] = self.time;
-            self.low[neighbor] = self.time;
-            self.time += 1;
-            self.path.push(neighbor);
+            self.discover(neighbor);
         } else if edge != self.parent_edge[vertex]
             && self.discovered[neighbor] < self.discovered[vertex]
         {
@@ -148,16 +137,13 @@ impl<'a> BlockSearch<'a> {
 
     fn finish_vertex(&mut self, vertex: usize) {
         self.path.pop();
-        let edge = self.parent_edge[vertex];
-        if edge == usize::MAX {
+        let Some(&parent) = self.path.last() else {
             debug_assert!(self.edge_stack.is_empty());
             return;
-        }
-        let item = &self.edges[edge];
-        let parent = if item.u == vertex { item.v } else { item.u };
+        };
         self.low[parent] = self.low[parent].min(self.low[vertex]);
         if self.low[vertex] >= self.discovered[parent] {
-            let block = self.pop_block(edge);
+            let block = self.pop_block(self.parent_edge[vertex]);
             self.blocks.push(block);
         }
     }
@@ -177,25 +163,11 @@ impl<'a> BlockSearch<'a> {
     }
 }
 
-pub(super) fn block_is_cyclic(block: &[usize], edges: &[TerminalEdge]) -> bool {
-    if block.len() < 3 {
-        return false;
-    }
-    let mut vertices = Vec::with_capacity(block.len() + 1);
-    for &edge in block {
-        vertices.push(edges[edge].u);
-        vertices.push(edges[edge].v);
-    }
-    vertices.sort_unstable();
-    vertices.dedup();
-    block.len() >= vertices.len()
-}
-
 pub(super) fn block_matrix(
     block: &[usize],
     edges: &[TerminalEdge],
 ) -> Result<SparseDistanceMatrix> {
-    let mut vertices = Vec::with_capacity(block.len() + 1);
+    let mut vertices = Vec::with_capacity(2 * block.len());
     for &edge in block {
         vertices.push(edges[edge].u);
         vertices.push(edges[edge].v);

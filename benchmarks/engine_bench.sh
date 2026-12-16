@@ -26,21 +26,13 @@
 # filesystem, and on this machine that is tmpfs. CARGO_TARGET_DIR moves the
 # working tree's own build the same way.
 #
-# Configurations. An arm whose holos takes `--engine auto|dense|sparse`
-# runs auto, forced-dense, and forced-sparse on one input file, which is
-# the routing axis. It also runs sparse-file, where both tools read the
-# triplet file: holos with `--format sparse --engine auto`, ripser with
-# `--format sparse`, at the same threshold and the same dimension. The
-# routing axis holds the file fixed and varies the engine. sparse-file
-# holds the format fixed, so every stratum carries one sparse-input ratio
-# that compares like with like. An older arm has no routing flag, so its
-# axis is the input file instead:
-#   dense    holos and ripser read the lower-distance file
-#   sparse   holos and ripser read the triplet file, --format sparse
-# A graph entry has no dense file, so every configuration of it reads the
-# triplet file. This script probes each arm's --help and picks the axis per
-# arm. ONLY_CONFIGS runs a subset of the names, so one configuration can be
-# timed again without repeating the rest.
+# For dense input, auto, forced-dense, and forced-sparse vary --engine
+# on the same lower-distance file. In sparse-file, both tools read the
+# same triplets. For graph entries, all four commands read triplets and
+# the current holos CLI always uses the sparse engine.
+#
+# The script checks each arm's --help. Without --engine, it selects
+# dense or sparse by input file. ONLY_CONFIGS selects a subset of names.
 #
 # Gate. A change lands when two conditions hold, for the routing ratios and
 # for the sparse-file ratios alike: every headline stratum median is at or
@@ -755,17 +747,12 @@ while IFS=$'\t' read -r id stratum input family generator n coord_dim param max_
         ripser_cmd=("$RIPSER_BIN" --format "$cfg_format" --dim "$max_dim"
             --threshold "$threshold" "$cfg_file")
         echo "ripser cmd ($cfg): $(record_cmd "${ripser_cmd[@]}")" >>"$RESULTS"
-        if ! ripser_stats="$(measure_repeat "$ripser_out" "$ripser_err" "$REPS" "${ripser_cmd[@]}")"; then
+        if ! ripser_stats="$(measure_repeat "$ripser_out" "$ripser_err" "$REPS" "$reference" "${ripser_cmd[@]}")"; then
             entry_void=1
             {
-                echo "VOID: ripser exited nonzero on the $cfg configuration"
+                echo "VOID: ripser failed or disagreed on the $cfg configuration"
                 sed 's/^/  /' "$ripser_err"
             } >>"$RESULTS"
-            continue
-        fi
-        if [[ "$(compare_diagrams "$reference" "$ripser_out")" != yes ]]; then
-            entry_void=1
-            echo "VOID: ripser's $cfg diagram disagrees with the reference" >>"$RESULTS"
             continue
         fi
         RIPSER_MEDIAN[$cfg]="$(field median_s "$ripser_stats")"
@@ -800,17 +787,12 @@ while IFS=$'\t' read -r id stratum input family generator n coord_dim param max_
                 continue
             fi
             echo "arm cmd ($label, $cfg): $(record_cmd "${arm_cmd[@]}")" >>"$RESULTS"
-            if ! arm_stats="$(measure_repeat "$arm_out" "$arm_err" "$REPS" "${arm_cmd[@]}")"; then
+            if ! arm_stats="$(measure_repeat "$arm_out" "$arm_err" "$REPS" "$reference" "${arm_cmd[@]}")"; then
                 entry_void=1
                 {
-                    echo "VOID: arm $label exited nonzero on the $cfg configuration"
+                    echo "VOID: arm $label failed or disagreed on the $cfg configuration"
                     sed 's/^/  /' "$arm_err"
                 } >>"$RESULTS"
-                continue
-            fi
-            if [[ "$(compare_diagrams "$reference" "$arm_out")" != yes ]]; then
-                entry_void=1
-                echo "VOID: arm $label, configuration $cfg, disagrees with the reference diagram" >>"$RESULTS"
                 continue
             fi
             ARM_DONE[$arm_key]="$arm_stats"

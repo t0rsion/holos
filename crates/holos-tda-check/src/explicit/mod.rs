@@ -26,6 +26,20 @@ pub struct VerifiedExplicitPersistence {
     pub bars: Vec<ProofBar>,
 }
 
+/// The labeled simplices retained by a checked explicit certificate.
+#[derive(Debug)]
+pub struct VerifiedExplicitSimplices(Vec<Vec<model::Simplex>>);
+
+impl VerifiedExplicitSimplices {
+    /// Return grades and original vertex labels in reduction order within each dimension.
+    pub fn rows(&self) -> impl Iterator<Item = (f64, &[usize])> {
+        self.0
+            .iter()
+            .flatten()
+            .map(|s| (s.grade, s.vertices.as_slice()))
+    }
+}
+
 /// Return true when bytes start with an explicit-complex certificate envelope.
 pub fn is_explicit_persistence(bytes: &[u8]) -> bool {
     bytes.starts_with(wire::MAGIC)
@@ -36,7 +50,18 @@ pub fn verify_explicit_persistence(
     bytes: &[u8],
     limits: ProofLimits,
 ) -> Result<VerifiedExplicitPersistence, ProofError> {
-    verify_decoded(decode(bytes, limits)?, limits)
+    verify_explicit_persistence_with_simplices(bytes, limits).map(|(summary, _)| summary)
+}
+
+/// Verify a bounded `HOLOSEXP` certificate and return its summary and simplices.
+///
+/// The certificate includes dimensions through one above the highest
+/// checked homology dimension.
+pub fn verify_explicit_persistence_with_simplices(
+    bytes: &[u8],
+    limits: ProofLimits,
+) -> Result<(VerifiedExplicitPersistence, VerifiedExplicitSimplices), ProofError> {
+    verify_decoded(decode(bytes, limits)?)
 }
 
 fn proof_error(message: impl Into<String>) -> ProofError {

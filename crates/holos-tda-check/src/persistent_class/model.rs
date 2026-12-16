@@ -1,29 +1,5 @@
 use crate::ProofBar;
-
-/// One source edge carried by a checked persistent-class artifact.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PersistentSourceEdge {
-    pub(crate) u: usize,
-    pub(crate) v: usize,
-    pub(crate) value: f64,
-}
-
-impl PersistentSourceEdge {
-    /// Return the lower endpoint.
-    pub fn u(&self) -> usize {
-        self.u
-    }
-
-    /// Return the higher endpoint.
-    pub fn v(&self) -> usize {
-        self.v
-    }
-
-    /// Return the source edge weight.
-    pub fn value(&self) -> f64 {
-        self.value
-    }
-}
+use crate::proof::{Graph, PersistentSourceEdge};
 
 /// One finite-field term of a checked persistent cocycle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -122,8 +98,10 @@ pub struct VerifiedPersistentClass {
     modulus: u32,
     group_id: [u8; 32],
     class_id: [u8; 32],
+    space_index: usize,
     basis_index: usize,
     interval: ProofBar,
+    interval_multiplicity: usize,
     scale: f64,
     cocycle: Vec<PersistentCocycleTerm>,
     pair: PersistentCriticalPair,
@@ -163,6 +141,13 @@ impl VerifiedPersistentClass {
         &self.class_id
     }
 
+    /// Return the zero-based index of this class space in the checked filtration.
+    ///
+    /// Replay orders distinct H1 intervals by birth, then by death.
+    pub fn space_index(&self) -> usize {
+        self.space_index
+    }
+
     /// Return the checked position in the canonical group basis.
     pub fn basis_index(&self) -> usize {
         self.basis_index
@@ -171,6 +156,11 @@ impl VerifiedPersistentClass {
     /// Return the checked persistence interval.
     pub fn interval(&self) -> ProofBar {
         self.interval
+    }
+
+    /// Return the number of H1 bars with this interval in the checked filtration.
+    pub fn interval_multiplicity(&self) -> usize {
+        self.interval_multiplicity
     }
 
     /// Return the checked representative scale.
@@ -205,8 +195,7 @@ impl VerifiedPersistentClass {
 }
 
 pub(crate) struct DecodedPersistentClass {
-    pub(crate) vertex_count: usize,
-    pub(crate) source: Vec<PersistentSourceEdge>,
+    pub(crate) source: Graph,
     pub(crate) threshold: Option<f64>,
     pub(crate) modulus: u32,
     pub(crate) group_id: [u8; 32],
@@ -222,16 +211,22 @@ pub(crate) struct DecodedPersistentClass {
 }
 
 impl DecodedPersistentClass {
-    pub(crate) fn into_verified(self) -> VerifiedPersistentClass {
+    pub(crate) fn into_verified(
+        self,
+        space_index: usize,
+        interval_multiplicity: usize,
+    ) -> VerifiedPersistentClass {
         VerifiedPersistentClass {
-            vertex_count: self.vertex_count,
-            source: self.source,
+            vertex_count: self.source.vertex_count,
+            source: self.source.edges,
             threshold: self.threshold,
             modulus: self.modulus,
             group_id: self.group_id,
             class_id: self.class_id,
+            space_index,
             basis_index: self.basis_index,
             interval: self.interval,
+            interval_multiplicity,
             scale: self.scale,
             cocycle: self.cocycle,
             pair: self.pair,

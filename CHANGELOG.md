@@ -6,6 +6,189 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-16
+
+### Rips diagrams and input
+
+- `holos_tda.ripser` accepts ripser.py arguments and returns its result keys.
+  It adds `n_jobs`, `do_cycles`, and an optional `cycles` result. It needs
+  NumPy. Sparse input and non-Euclidean metrics need SciPy. Holos computes
+  in float64. Rounding to float32 in ripser.py can change short bars.
+- `n_perm` selects distinct indices greedily. Standardized Euclidean and
+  Mahalanobis distances use the full input cloud. Sparse input does not support
+  sampling. After SciPy sums duplicate entries, weights stored in both
+  triangles must agree. The diagonal must be zero. Missing sparse entries
+  and positive infinity off the diagonal mark absent edges.
+- Rust accepts row-major points in `rips_persistence_flat_points`,
+  `DistanceMatrix::from_flat_points`, and `PointCloudGraph::build_flat`.
+  `DistanceMatrix` adds `euclidean_row` and `to_sparse_at`.
+  `SparseDistanceMatrix` adds `from_triplet_iter` and `enclosing_radius`.
+- `--format sparse --vertex-count N` keeps isolated vertices. The point reader
+  rejects leading and interior empty fields. One trailing comma is valid.
+- Dense H0 can use a minimum spanning forest with linear scratch space.
+  By default, `holos INPUT --dim 0` streams lower-distance rows. H1 can
+  skip later edges after checking that the diagram cannot change.
+- `holos max-vertices` and `max_vertices` in Rust and Python report simplex
+  index capacity for a dimension and modulus. Memory can run out sooner.
+  Checking every dimension prevents index overflow over odd primes.
+
+### Batches and derivatives
+
+- Python's `rips_points_batch` reads clouds of varying sizes in blocks from
+  arrays or finite iterators. It provides diagrams, Betti counts, and
+  lifetimes. `rips_lifetimes` keeps only the longest finite lifetimes.
+- The `torch` extra supports differentiable diagrams for points, batches, and
+  sparse edge weights. Rust's `rips_edge_pairs` and `rips_edge_pairs_sparse`
+  identify endpoint edges. The edge radius bounds weight changes that preserve
+  those assignments. At zero radius, PyTorch raises an error unless
+  `ties="ordered"` fixes the assignments. A tie can still lack a derivative.
+- Rust and Python add `rips_directional_sparse` for right derivatives as
+  weights change. Python's `rips_directional_points` takes constant velocities
+  and can check distance order through a given step.
+  `DirectionalBar.opening_order` distinguishes linear and quadratic openings.
+  Edges at the cutoff must stay in the graph for small positive times.
+
+### H1 cycles and class proofs
+
+- Rust and Python add `rips_cycles` and `rips_cycles_sparse`. Each H1 bar
+  has a cycle whose latest edge is the birth edge with coefficient one.
+  Finite cycles bound at death. Essential cycles use the H0 forest.
+- `holos --cycles FILE` writes JSON and can run with `--representatives`. Rust
+  adds `rips_cycles_with_classes` and `rips_cycles_with_classes_sparse`. In
+  Python's `ripser`, `do_cycles` requires `maxdim >= 1` and `do_cocycles`
+  requires `maxdim <= 1`. Both options return H1 representatives only.
+- Cycle runs reduce H1 serially without a fixed memory cap. They exclude
+  edge collapse. For repeated intervals, cycles and cocycles at matching
+  indices need not pair to one. `holos-check` checks cycles in proofs only.
+- `holos list-classes FILE` lists intervals, fields, scales, IDs, and indices
+  from `--representatives` JSON. With `--class-spaces FILE`, `persistent-class`
+  and `persistent-circular` check the selected class against the input.
+  Rust adds `PersistentClassArtifact::build_for_class`.
+- Python's `persistent_class_*` and `persistent_circular_*` accept a
+  `persistent_class` record from `rips_*_classes`. Both return `threshold`
+  and a reusable `class` record. With a record, the field must match and
+  dense input defaults to the enclosing radius. Index selection alone
+  defaults to all finite edges. With indices alone, Python uses Z/2 for
+  class proofs and Z/47 for coordinates. The CLI uses Z/47 for both.
+- `class_correspondences` checks cocycles and available provenance at supported
+  scales. `lift_h1_classes` requires provenance and checks critical simplices.
+  Essential H1 classes use the same representative scale with and without
+  collapse on the same input.
+- NumPy batches and PyTorch diagrams expose `lifetimes`, `lifetime_rows`, and
+  `h1_interval`. With `keep_source=True`, `h1_witness` and `h1_coordinate`
+  check a selected class. For repeated intervals, choose a `basis_index` from
+  `h1_interval(...).basis_indices`. The gradient does not select a basis class.
+- Python's `verify_persistent_class` and `verify_persistent_coordinate` replay
+  saved proofs and can compare the graph with points or weighted edges.
+  `H1Witness` includes the cycle, cocycle, and bounding chain. In
+  `holos-tda-check`, `VerifiedPersistentClass` adds `check_point_source`,
+  `check_sparse_source`, `space_index`, and `interval_multiplicity`. Both
+  languages offer `restricted_cochain_factor` to compare a cochain with the
+  checked class at a scale from birth through the representative scale.
+- Persistent H1 proofs bind all finite edges. Rust's
+  `PersistentClassArtifact::check_parameters` and `check_source_size` can
+  reject oversized inputs early. Construction checks encoded size. Replay
+  limits include canonical cocycle terms.
+- For persistent classes and coordinates,
+  `holos-check ARTIFACT --emit class-json` prints the checked selection. Use
+  `--emit cycle`, `--emit cocycle`, or `--emit source` for rows. The text
+  summary now spans two lines.
+
+### Circular coordinates and degree-Rips grids
+
+- `holos cohomology --cocycle FILE --basis INDEX` exports an H1 cocycle for
+  `holos circular`. `CircularCoordinateArtifact::build_continuation` checks
+  the lift, potential, source class, and relation between graphs.
+  Automatic lifting can fail even when an integral lift exists.
+  A fixed-scale `HOLOSCC` proof stores the active graph without edge
+  weights. It does not certify the persistence interval.
+- For fixed-scale or persistent coordinates, `--emit phases` prints phases
+  in turns. `--emit component-phases` adds roots. A unique nonzero continuation
+  supports `--emit continued-phases` and `--emit continued-component-phases`.
+  The first graph must carry a coordinate. Both states share a triangle limit.
+- `holos bipersistence INPUT --preflight` reports axes, node and cover map
+  counts, and limits. `--max-nodes` sets the node limit.
+  `--reopen INPUT OUTPUT` adds claims to a saved grid. Rust adds
+  `BipersistenceArtifact::decode_with_module`. Python adds
+  `holos_tda.bipersistence.reopen_bipersistence_artifact`.
+- Decoded grids expose the graph, axes, modulus, ranks, and cover maps. Rust's
+  `decode_with_families` and Python's `circular_families` return the replayed
+  families. `holos-check` accepts `--emit source` and `--max-tolerance` for
+  grids. The CLI report includes each family's base class. `--class-cocycle`
+  preserves the coefficients of the supplied class. The grid byte limit
+  applies to each cocycle and region file.
+- Independent grid replay restricts cocycles directly between comparable
+  grades and skips pairs of zero spaces in generalized rank queries.
+  The coefficient limits still apply to every pair.
+
+### Explicit complexes and file checks
+
+- `holos explicit INPUT ARTIFACT` prints the diagram and certifies a filtered
+  complex. Use `holos-check ARTIFACT --emit diagram` for CSV or
+  `--emit simplices` for grades and vertex labels. The producer adds
+  `ExplicitReductionCertificate::from_simplices`. The checker adds
+  `verify_explicit_persistence_with_simplices`. Include every nonempty face.
+- Scalar and explicit proofs enforce bar and term limits during construction.
+  Explicit decoders bound stored dimensions by the requested dimension.
+  The grid byte limit includes the digest. Cohomology construction and replay
+  reject excess incidences during simplex enumeration.
+- The CLI rejects conflicting paths and stages related files before replacing
+  any destination. A later rename can still fail. `holos-check` checks size
+  and format before reading the full file and accepts `--help` and `--version`.
+
+### Migrating from 0.9
+
+- Rust's default `cli` feature enables `holos` and `holos_tda::cli`. Match
+  `Error::IndexOverflow { n, dim, .. }` to ignore `modulus` and `max_vertices`.
+- `BipersistenceArtifact::record_circular_family` returns the family.
+  Use `.map(drop)` for `Result<()>`.
+- Construct `CohomologyRelation` and `CohomologyRestriction` with
+  `cohomology_relation` and `cohomology_restriction`. Read fields through
+  methods such as `basis()` and `columns()`. Relations enforce the supplied
+  limits.
+- Replace Python's `threads` with `n_jobs`. Use `n_jobs=1` for `threads=0` or
+  `-1` for all CPUs available to the process. Import `cohomology_space`,
+  `cohomology_relation`, and `compile_explicit_persistence` from `holos_tda`.
+  `holos_tda.collapse` is gone.
+- Python requires integer counts, selectors, dimensions, and moduli, and real
+  scales, thresholds, tolerances, and grades. Exclude booleans, NumPy
+  durations, strings, masked entries, and complex values. Edge tables accept
+  integer-valued float labels. Dense distance matrices must be symmetric with a
+  zero diagonal. Match `essential` to `death` in class records. Use
+  `death=None` for survivors.
+- Replace `StrictSparseProgram` and `finite_h1_intervals` with
+  `holos_tda.torch.rips_sparse(n, edge_index, weights).finite(dim=1)`.
+  Supply a `(2, m)` int32 or int64 index tensor and `m` float32 or float64
+  weights. Each call recomputes the diagram and returns float64 endpoints.
+- Collapse is serial. Replace `CollapseSchedule` and its builders with
+  `params.with_edge_collapse()`. Keep `--collapse-edges` or
+  `collapse_edges=True`. Drop `--collapse-schedule`, `--collapse-objective`,
+  `--collapse-work-limit`, and their Python equivalents. Use `step.pass()` in
+  place of `step.position().number()` and `edge_tests` for `logical_tests`.
+  Timings, schedule counters, and certificate work and completeness fields are
+  gone.
+- Rebuild `HOLOSCOL` files from the original input with
+  `--collapse-certificate` and `--collapse-edges`. `holos verify-collapse`
+  accepts only wire version 2 with algorithm version 1. In Rust,
+  `CollapseArtifact::from_result` rejects a reduced graph if its vertex count
+  differs from the certificate.
+- `ReductionCertificate` retains `build` and `verify` in memory. It drops
+  `encode`, `decode`, `repair`, `reindex`, and `compile_region`. The module
+  `graded_certificate` is private. Use `ExplicitReductionCertificate` for
+  explicit filtrations.
+
+Keep a copy of 0.9 to read the following formats. Holos removes their APIs,
+commands, and verifiers. It also removes the benchmarks for programs and
+collapse schedules.
+
+| Workflow | Removed formats |
+|---|---|
+| Persistence programs, program traces, persistence atlases, and indexes (`--program`, `--atlas`, `prove`, `index`) | `HOLOSPRG`, `HOLOSDLT`, `HOLOSATL`, `HOLOSPF`, `HOLOSIP`, `HOLOSDP` |
+| Relative interfaces and distributed manifests | `HOLOSRI`, `HOLOSDM`, `HOLOSDW` |
+| Trajectories, kinetic zigzags, and zigzag decomposition | `HOLOSTRC`, `HOLOSZZ` |
+| Synthesis, intervention, and coverage | `HOLOSSYN`, `HOLOSCI`, `HOLOSINT`, `HOLOSCOV`, `HOLOSGEO` |
+| Collapse portfolios and standalone reduction files | `HOLOSPOR`, `HOLOSRED` |
+
 ## [0.9.0] - 2026-09-15
 
 ### Added
@@ -793,7 +976,8 @@ First public release.
 - Reproducible benchmark harness (`benchmarks/run.sh`) that refuses dirty
   trees, records full provenance, and fails on any diagram mismatch.
 
-[Unreleased]: https://github.com/t0rsion/holos/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/t0rsion/holos/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/t0rsion/holos/releases/tag/v0.10.0
 [0.9.0]: https://github.com/t0rsion/holos/releases/tag/v0.9.0
 [0.8.0]: https://github.com/t0rsion/holos/releases/tag/v0.8.0
 [0.7.0]: https://github.com/t0rsion/holos/releases/tag/v0.7.0

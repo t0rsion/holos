@@ -24,7 +24,7 @@ fi
 exec taskset -c "$AFFINITY" python3 "$HERE/external_bipersistence.py" \
     --root "$ROOT" \
     --input "$HERE/external_bipersistence_cases.json" \
-    --holos "${HOLOS_BIN:-$ROOT/target/release/holos}" \
+    --holos "${HOLOS_BIN:-${CARGO_TARGET_DIR:-$ROOT/target}/release/holos}" \
     --multipers-python "$PYTHON" \
     --affinity "$AFFINITY" \
     "$@"

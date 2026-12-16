@@ -21,6 +21,6 @@ pub fn verify_persistent_coordinate(
 ) -> Result<VerifiedPersistentCoordinate, ProofError> {
     limits.validate()?;
     let claim = wire::decode(bytes, limits)?;
-    let class = verify_persistent_class(&claim.nested_bytes, limits.proof)?;
+    let class = verify_persistent_class(claim.nested_bytes, limits.proof)?;
     verify::verify_decoded(claim, class)
 }

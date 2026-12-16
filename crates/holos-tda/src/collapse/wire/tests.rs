@@ -1,10 +1,8 @@
 use super::*;
 
 use crate::DistanceMatrix;
+use crate::collapse::collapse_dense;
 use crate::collapse::verify::verify_dense_artifact;
-use crate::collapse::{
-    AdaptiveCollapseParams, CollapseObjective, collapse_dense, collapse_dense_adaptive,
-};
 use proptest::prelude::*;
 
 fn k4() -> DistanceMatrix {
@@ -12,34 +10,62 @@ fn k4() -> DistanceMatrix {
 }
 
 #[test]
-fn every_certificate_version_round_trips_canonically() {
-    let results = [
-        collapse_dense(&k4(), None).unwrap(),
-        crate::collapse::collapse_dense_rounds_parallel(&k4(), None, 2).unwrap(),
-        collapse_dense_adaptive(
-            &k4(),
-            None,
-            AdaptiveCollapseParams::new(CollapseObjective::H2),
-        )
-        .unwrap(),
-    ];
-    for result in results {
-        let artifact = CollapseArtifact::from_result(&result).unwrap();
-        let bytes = artifact.encode().unwrap();
-        let decoded = CollapseArtifact::decode(&bytes, DecodeLimits::default()).unwrap();
-        assert_eq!(decoded, artifact);
-        assert_eq!(decoded.encode().unwrap(), bytes);
+fn serial_certificate_round_trips_canonically() {
+    let result = collapse_dense(&k4(), None).unwrap();
+    let artifact = CollapseArtifact::from_result(&result).unwrap();
+    let bytes = artifact.encode().unwrap();
+    let decoded = CollapseArtifact::decode(&bytes, DecodeLimits::default()).unwrap();
+    assert_eq!(decoded, artifact);
+    assert_eq!(decoded.encode().unwrap(), bytes);
+}
+
+#[test]
+fn output_cannot_gain_an_isolated_vertex() {
+    let input = DistanceMatrix::from_condensed(Vec::new()).unwrap();
+    let mut result = collapse_dense(&input, None).unwrap();
+    result.matrix = crate::SparseDistanceMatrix::from_triplets(2, &[]).unwrap();
+    assert!(CollapseArtifact::from_result(&result).is_err());
+}
+
+#[test]
+fn non_serial_algorithm_versions_are_rejected_as_unknown() {
+    let result = collapse_dense(&k4(), None).unwrap();
+    let bytes = CollapseArtifact::from_result(&result)
+        .unwrap()
+        .encode()
+        .unwrap();
+    for version in [0u32, 2, 3, 99] {
+        let mut edited = bytes.clone();
+        edited[11..15].copy_from_slice(&version.to_be_bytes());
+        let error = CollapseArtifact::decode(&edited, DecodeLimits::default()).unwrap_err();
+        assert!(
+            error.message().contains("unknown algorithm version"),
+            "{}",
+            error.message()
+        );
     }
 }
 
 #[test]
+fn the_wire_version_with_schedule_fields_is_rejected() {
+    let result = collapse_dense(&k4(), None).unwrap();
+    let mut bytes = CollapseArtifact::from_result(&result)
+        .unwrap()
+        .encode()
+        .unwrap();
+    assert_eq!(&bytes[8..10], &2u16.to_be_bytes());
+    bytes[8..10].copy_from_slice(&1u16.to_be_bytes());
+    let error = CollapseArtifact::decode(&bytes, DecodeLimits::default()).unwrap_err();
+    assert!(
+        error.message().contains("unsupported wire version 1"),
+        "{}",
+        error.message()
+    );
+}
+
+#[test]
 fn truncation_corruption_and_trailing_bytes_are_rejected() {
-    let result = collapse_dense_adaptive(
-        &k4(),
-        None,
-        AdaptiveCollapseParams::new(CollapseObjective::H1),
-    )
-    .unwrap();
+    let result = collapse_dense(&k4(), None).unwrap();
     let bytes = CollapseArtifact::from_result(&result)
         .unwrap()
         .encode()
@@ -49,7 +75,7 @@ fn truncation_corruption_and_trailing_bytes_are_rejected() {
     }
     let mut corrupt = bytes.clone();
     // The input binding starts after the fixed fields of this envelope.
-    corrupt[59] ^= 1;
+    corrupt[48] ^= 1;
     assert!(CollapseArtifact::decode(&corrupt, DecodeLimits::default()).is_err());
 
     let mut trailing = bytes;
@@ -68,9 +94,9 @@ fn noncanonical_output_records_are_rejected() {
         .encode()
         .unwrap();
 
-    // The two 24-byte output records start after the 139-byte header.
+    // The two 24-byte output records start after the 128-byte header.
     let mut permuted = bytes.clone();
-    let (first, second) = permuted[139..187].split_at_mut(24);
+    let (first, second) = permuted[128..176].split_at_mut(24);
     first.swap_with_slice(second);
     assert!(
         CollapseArtifact::decode(&permuted, DecodeLimits::default())
@@ -80,7 +106,7 @@ fn noncanonical_output_records_are_rejected() {
     );
 
     let mut negative_zero = bytes;
-    negative_zero[155..163].copy_from_slice(&(-0.0f64).to_bits().to_be_bytes());
+    negative_zero[144..152].copy_from_slice(&(-0.0f64).to_bits().to_be_bytes());
     assert!(
         CollapseArtifact::decode(&negative_zero, DecodeLimits::default())
             .unwrap_err()
@@ -117,12 +143,7 @@ fn byte_and_collection_limits_apply_before_success() {
 
 #[test]
 fn independent_verifier_checks_the_input_binding_and_certificate() {
-    let result = collapse_dense_adaptive(
-        &k4(),
-        None,
-        AdaptiveCollapseParams::new(CollapseObjective::H2),
-    )
-    .unwrap();
+    let result = collapse_dense(&k4(), None).unwrap();
     let artifact = CollapseArtifact::decode(
         &CollapseArtifact::from_result(&result)
             .unwrap()

@@ -6,6 +6,7 @@ use crate::{
 use super::super::model::{ArtifactCircularFamily, ArtifactCircularStatus, BipersistenceArtifact};
 use super::super::{BipersistenceRectangleClaim, BipersistenceRegionClaim};
 use super::super::{F64_BITS_CODEC, MAGIC, VERSION};
+use crate::wire::{self, put_u16, put_u32, put_u64};
 
 pub(super) fn encode_payload(artifact: &BipersistenceArtifact) -> Result<Vec<u8>> {
     let mut output = Vec::new();
@@ -203,25 +204,8 @@ fn encode_kind(kind: ClassExtensionKind) -> u8 {
     }
 }
 
-fn put_u16(output: &mut Vec<u8>, value: u16) {
-    output.extend_from_slice(&value.to_be_bytes());
-}
-
-fn put_u32(output: &mut Vec<u8>, value: u32) {
-    output.extend_from_slice(&value.to_be_bytes());
-}
-
-fn put_u64(output: &mut Vec<u8>, value: u64) {
-    output.extend_from_slice(&value.to_be_bytes());
-}
-
 fn put_usize(output: &mut Vec<u8>, value: usize) -> Result<()> {
-    put_u64(
-        output,
-        u64::try_from(value)
-            .map_err(|_| crate::Error::InvalidInput("bipersistence integer exceeds u64".into()))?,
-    );
-    Ok(())
+    Ok(wire::put_usize(output, value, "bipersistence integer")?)
 }
 
 fn put_u64s(output: &mut Vec<u8>, values: &[u64]) -> Result<()> {

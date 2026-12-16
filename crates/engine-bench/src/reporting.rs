@@ -85,21 +85,16 @@ pub(super) fn print_header(
     );
     for cfg in configs {
         println!(
-            "kind=config entry={} config={} engine={} input_kind={} threads={} collapse=off routing={}",
+            "kind=config entry={} config={} engine={} input_kind={input_kind} threads={threads} collapse=off routing={}",
             args.entry,
             cfg.name,
             engine_name(cfg.engine),
-            args.threads,
-            match (args.format, cfg.engine) {
-                (Format::Sparse, Engine::Sparse) => "triplet_graph",
-                (Format::Sparse, _) => "widened_matrix",
-                (_, Engine::Sparse) => "thresholded_graph",
-                (_, _) => "distance_matrix",
-            },
             match cfg.engine {
                 Engine::Auto => "auto",
                 _ => "forced",
-            }
+            },
+            input_kind = input_kind(args.format, cfg.engine),
+            threads = args.threads,
         );
     }
     for (rep, order) in rotation.iter().enumerate() {
@@ -119,6 +114,15 @@ pub(super) fn print_header(
             outcome.diagram.bars.len(),
             configs[0].name
         );
+    }
+}
+
+fn input_kind(format: Format, engine: Engine) -> &'static str {
+    match (format, engine) {
+        (Format::Sparse, Engine::Sparse) => "triplet_graph",
+        (Format::Sparse, _) => "widened_matrix",
+        (_, Engine::Sparse) => "thresholded_graph",
+        (_, _) => "distance_matrix",
     }
 }
 

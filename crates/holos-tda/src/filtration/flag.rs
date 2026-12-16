@@ -1,5 +1,3 @@
-use std::collections::BTreeMap;
-
 use crate::SparseDistanceMatrix;
 
 use super::grade::{FiltrationError, ScalarGrade};
@@ -60,28 +58,28 @@ impl FilteredSimplicialComplex<ScalarGrade> {
     ) -> Result<Self, FiltrationError> {
         let threshold = validate_flag_params(input, labels, params)?;
         let zero = ScalarGrade::new(0.0)?;
-        let vertices = labels
-            .iter()
-            .map(|&vertex| FilteredSimplex::new(vec![vertex], zero))
+        let vertices = (0..input.len())
+            .map(|vertex| FilteredSimplex::new(vec![vertex], zero))
             .collect::<Vec<_>>();
         let mut simplices = vec![vertices];
-        let label_to_local: BTreeMap<_, _> = labels
-            .iter()
-            .copied()
-            .enumerate()
-            .map(|(local, label)| (label, local))
-            .collect();
+        simplices
+            .try_reserve_exact(params.max_dimension)
+            .map_err(|_| FiltrationError::new("too many flag-complex dimensions"))?;
         for dimension in 1..=params.max_dimension {
             let next = extend_flag_dimension(
                 input,
-                labels,
-                &label_to_local,
                 &simplices[dimension - 1],
                 dimension,
                 threshold,
                 params.limits.for_dimension(dimension),
             )?;
             simplices.push(next);
+        }
+        // Keep local indices until the last graph lookup.
+        for simplex in simplices.iter_mut().flatten() {
+            for vertex in &mut simplex.vertices {
+                *vertex = labels[*vertex];
+            }
         }
         Self::new(labels.to_vec(), simplices)
     }
@@ -113,57 +111,35 @@ fn validate_flag_params(
 
 fn extend_flag_dimension(
     input: &SparseDistanceMatrix,
-    labels: &[usize],
-    label_to_local: &BTreeMap<usize, usize>,
     faces: &[FilteredSimplex<ScalarGrade>],
     dimension: usize,
     threshold: f64,
     limit: usize,
 ) -> Result<Vec<FilteredSimplex<ScalarGrade>>, FiltrationError> {
     let mut simplices = Vec::new();
-    for simplex in faces {
-        let last_local = label_to_local[&simplex.vertices()[dimension - 1]];
-        for (local_vertex, &label) in labels.iter().enumerate().skip(last_local + 1) {
-            if let Some(coface) = extend_flag_simplex(
-                input,
-                label_to_local,
-                simplex,
-                local_vertex,
-                label,
-                threshold,
-            )? {
-                simplices.push(coface);
-                if simplices.len() > limit {
+    for face in faces {
+        let (&last, prefix) = face.vertices().split_last().expect("nonempty flag simplex");
+        for (vertex, distance) in input.neighbors(last) {
+            if vertex <= last || distance > threshold {
+                continue;
+            }
+            let initial = face.grade().value().max(distance);
+            let diameter = prefix.iter().try_fold(initial, |value, &member| {
+                let edge = input.get(member, vertex);
+                (edge.is_finite() && edge <= threshold).then(|| value.max(edge))
+            });
+            if let Some(value) = diameter {
+                if simplices.len() == limit {
                     return Err(FiltrationError::new(format!(
                         "flag-complex dimension {dimension} exceeds the simplex limit"
                     )));
                 }
+                let mut vertices = Vec::with_capacity(dimension + 1);
+                vertices.extend_from_slice(face.vertices());
+                vertices.push(vertex);
+                simplices.push(FilteredSimplex::new(vertices, ScalarGrade::new(value)?));
             }
         }
     }
     Ok(simplices)
-}
-
-fn extend_flag_simplex(
-    input: &SparseDistanceMatrix,
-    label_to_local: &BTreeMap<usize, usize>,
-    simplex: &FilteredSimplex<ScalarGrade>,
-    local_vertex: usize,
-    label: usize,
-    threshold: f64,
-) -> Result<Option<FilteredSimplex<ScalarGrade>>, FiltrationError> {
-    let mut value = simplex.grade().value();
-    for member in simplex.vertices() {
-        let edge = input.get(label_to_local[member], local_vertex);
-        if !edge.is_finite() || edge > threshold {
-            return Ok(None);
-        }
-        value = value.max(edge);
-    }
-    let mut vertices = simplex.vertices().to_vec();
-    vertices.push(label);
-    Ok(Some(FilteredSimplex::new(
-        vertices,
-        ScalarGrade::new(value)?,
-    )))
 }

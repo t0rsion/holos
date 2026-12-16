@@ -1,14 +1,13 @@
-use super::super::{
-    CollapseCertificate, CollapseCompleteness, CollapseObjective, RemovalStep, SchedulePosition,
-};
+use super::super::{CollapseCertificate, RemovalStep};
 use super::model::{
-    ArtifactCounts, ArtifactError, ArtifactHeader, ArtifactMetadata, ArtifactMetadataPrefix,
-    ArtifactTail, CollapseArtifact, DecodeLimits,
+    ArtifactCounts, ArtifactError, ArtifactHeader, ArtifactMetadata, ArtifactTail,
+    CollapseArtifact, DecodeLimits,
 };
-use super::primitives::Reader;
+use super::primitives::read_optional_f64;
 use super::validation::{canonical_output, reconstruct_input, validate_edges};
 use super::{F64_BITS_CODEC, MAGIC, WIRE_VERSION};
 use crate::SparseDistanceMatrix;
+use crate::wire::Reader;
 
 pub(super) fn validate_artifact_size(
     bytes: &[u8],
@@ -48,53 +47,28 @@ pub(super) fn decode_header(
     reader: &mut Reader<'_>,
     limits: DecodeLimits,
 ) -> Result<ArtifactHeader, ArtifactError> {
-    let prefix = decode_metadata_prefix(reader)?;
+    let metadata = decode_metadata_prefix(reader)?;
     let tail = decode_header_tail(reader, limits)?;
     Ok(ArtifactHeader {
-        metadata: ArtifactMetadata {
-            algorithm_version: prefix.algorithm_version,
-            objective: prefix.objective,
-            completeness: prefix.completeness,
-            requested_threshold: prefix.requested_threshold,
-            terminal_level: prefix.terminal_level,
-            work_limit: tail.work_limit,
-            work_used: tail.work_used,
-        },
+        metadata,
         counts: tail.counts,
         input_digest: tail.input_digest,
         output_digest: tail.output_digest,
     })
 }
 
-fn decode_metadata_prefix(
-    reader: &mut Reader<'_>,
-) -> Result<ArtifactMetadataPrefix, ArtifactError> {
-    Ok(ArtifactMetadataPrefix {
-        algorithm_version: reader.u32()?,
-        objective: decode_objective(reader.u8()?)?,
-        completeness: decode_completeness(reader.u8()?)?,
-        requested_threshold: reader.optional_f64()?,
-        terminal_level: f64::from_bits(reader.u64()?),
+fn decode_metadata_prefix(reader: &mut Reader<'_>) -> Result<ArtifactMetadata, ArtifactError> {
+    let algorithm_version = reader.u32()?;
+    if algorithm_version != 1 {
+        return Err(ArtifactError::new(format!(
+            "unknown algorithm version {algorithm_version}"
+        )));
+    }
+    Ok(ArtifactMetadata {
+        algorithm_version,
+        requested_threshold: read_optional_f64(reader)?,
+        terminal_level: reader.f64()?,
     })
-}
-
-fn decode_objective(tag: u8) -> Result<Option<CollapseObjective>, ArtifactError> {
-    match tag {
-        0 => Ok(None),
-        1 => Ok(Some(CollapseObjective::H1)),
-        2 => Ok(Some(CollapseObjective::H2)),
-        _ => Err(ArtifactError::new(format!("unknown objective tag {tag}"))),
-    }
-}
-
-fn decode_completeness(tag: u8) -> Result<CollapseCompleteness, ArtifactError> {
-    match tag {
-        0 => Ok(CollapseCompleteness::CompleteFixedPoint),
-        1 => Ok(CollapseCompleteness::BudgetLimited),
-        _ => Err(ArtifactError::new(format!(
-            "unknown completeness tag {tag}"
-        ))),
-    }
 }
 
 fn decode_header_tail(
@@ -102,8 +76,6 @@ fn decode_header_tail(
     limits: DecodeLimits,
 ) -> Result<ArtifactTail, ArtifactError> {
     let (vertex_count, input_edges, output_edges) = decode_graph_counts(reader, limits)?;
-    let work_limit = reader.optional_u64()?;
-    let work_used = reader.u64()?;
     let input_digest = reader.array32()?;
     let output_digest = reader.array32()?;
     let steps = reader.bounded_usize("step count", limits.max_steps)?;
@@ -116,8 +88,6 @@ fn decode_header_tail(
             output_edges,
             steps,
         },
-        work_limit,
-        work_used,
         input_digest,
         output_digest,
     })
@@ -163,7 +133,7 @@ pub(super) fn validate_minimum_records(
         .and_then(|bytes| {
             counts
                 .steps
-                .checked_mul(41)
+                .checked_mul(40)
                 .and_then(|steps| bytes.checked_add(steps))
         })
         .ok_or_else(|| ArtifactError::new("minimum record bytes overflow usize"))?;
@@ -183,11 +153,7 @@ pub(super) fn decode_output_edges(
 ) -> Result<Vec<(usize, usize, f64)>, ArtifactError> {
     let mut output = Vec::with_capacity(counts.output_edges);
     for _ in 0..counts.output_edges {
-        output.push((
-            reader.usize()?,
-            reader.usize()?,
-            f64::from_bits(reader.u64()?),
-        ));
+        output.push((reader.usize()?, reader.usize()?, reader.f64()?));
     }
     validate_edges(counts.vertex_count, &output, "encoded output")?;
     Ok(output)
@@ -213,28 +179,17 @@ fn decode_step(
 ) -> Result<RemovalStep, ArtifactError> {
     let u = reader.usize()?;
     let v = reader.usize()?;
-    let value = f64::from_bits(reader.u64()?);
-    let position = decode_schedule_position(reader.u8()?, reader.usize()?)?;
+    let value = reader.f64()?;
+    let pass = reader.usize()?;
     let witness_count = reader.usize()?;
     record_witness_count(reader, witness_total, witness_count, limits)?;
     Ok(RemovalStep {
         u,
         v,
         value,
-        position,
+        pass,
         witnesses: decode_witnesses(reader, witness_count)?,
     })
-}
-
-fn decode_schedule_position(tag: u8, number: usize) -> Result<SchedulePosition, ArtifactError> {
-    match tag {
-        1 => Ok(SchedulePosition::Pass(number)),
-        2 => Ok(SchedulePosition::Round(number)),
-        3 => Ok(SchedulePosition::Sequence(number)),
-        _ => Err(ArtifactError::new(format!(
-            "unknown schedule-position tag {tag}"
-        ))),
-    }
 }
 
 fn record_witness_count(
@@ -269,19 +224,8 @@ fn decode_witnesses(
     count: usize,
 ) -> Result<Vec<(f64, usize)>, ArtifactError> {
     (0..count)
-        .map(|_| Ok((f64::from_bits(reader.u64()?), reader.usize()?)))
+        .map(|_| Ok((reader.f64()?, reader.usize()?)))
         .collect()
-}
-
-pub(super) fn finish_decode(reader: &Reader<'_>) -> Result<(), ArtifactError> {
-    if reader.remaining() == 0 {
-        Ok(())
-    } else {
-        Err(ArtifactError::new(format!(
-            "{} trailing bytes after the envelope",
-            reader.remaining()
-        )))
-    }
 }
 
 pub(super) fn assemble_artifact(
@@ -304,10 +248,6 @@ pub(super) fn assemble_artifact(
 fn decoded_certificate(header: &ArtifactHeader, steps: Vec<RemovalStep>) -> CollapseCertificate {
     CollapseCertificate {
         algorithm_version: header.metadata.algorithm_version,
-        objective: header.metadata.objective,
-        completeness: header.metadata.completeness,
-        work_limit: header.metadata.work_limit,
-        work_used: header.metadata.work_used,
         vertex_count: header.counts.vertex_count,
         requested_threshold: header.metadata.requested_threshold,
         terminal_level: header.metadata.terminal_level,

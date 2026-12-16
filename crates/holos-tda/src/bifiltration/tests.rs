@@ -162,3 +162,35 @@ fn declared_grid_requires_its_terminal_parameters() {
     .unwrap_err();
     assert!(error.to_string().contains("must equal its last scale"));
 }
+
+#[test]
+fn tied_edges_jump_over_skipped_degree_levels() {
+    let graph = SparseDistanceMatrix::from_triplets(
+        6,
+        &[
+            (0, 1, 0.0),
+            (1, 2, 0.4),
+            (0, 2, 0.6),
+            (0, 3, 1.0),
+            (1, 3, 1.0),
+            (0, 4, 1.0),
+            (1, 4, 1.1),
+            (0, 5, 2.5),
+        ],
+    )
+    .unwrap();
+    let grid = DegreeRipsBifiltration::from_graph_on_grid(
+        &graph,
+        vec![0.0, 0.5, 0.75, 1.5, 2.0],
+        vec![5, 4, 2, 0],
+        DegreeRipsParams::default(),
+    )
+    .unwrap();
+    let edges = &grid.bifiltration().simplices()[1];
+    assert_eq!(edges[0].vertices(), &[0, 1]);
+    assert_eq!(
+        edges[0].births().grades(),
+        &[Bigrade::new(0, 3), Bigrade::new(2, 2), Bigrade::new(3, 1)]
+    );
+    assert_eq!(edges.len(), 7);
+}

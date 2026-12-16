@@ -14,8 +14,6 @@ def run():
 
     # collapse_edges=True yields the identical diagram through every entry point.
     _check_collapse_edges(sq, pd, cyc)
-    _check_schedules(sq, cyc)
-    _check_adaptive_error(sq)
 
     _check_coefficients()
     _check_cli()
@@ -30,34 +28,6 @@ def _check_collapse_edges(sq, pd, cyc):
     ) == holos_tda.rips_condensed(pd, max_dim=1)
     assert holos_tda.rips_sparse(
         4, cyc, collapse_edges=True) == holos_tda.rips_sparse(4, cyc)
-
-
-def _check_schedules(sq, cyc):
-    # Every public schedule, both adaptive objectives, and a partial adaptive run
-    # preserve the diagram.
-    for schedule in ("ordered", "rounds"):
-        assert holos_tda.rips_points(
-            sq, max_dim=1, threads=2, collapse_edges=True,
-            collapse_schedule=schedule,
-        ) == holos_tda.rips_points(sq, max_dim=1)
-    for objective in ("h1", "h2"):
-        assert holos_tda.rips_points(
-            sq, max_dim=1, collapse_edges=True, collapse_schedule="adaptive",
-            collapse_objective=objective,
-        ) == holos_tda.rips_points(sq, max_dim=1)
-    assert holos_tda.rips_sparse(
-        4, cyc, collapse_edges=True, collapse_schedule="adaptive",
-        collapse_work_limit=0,
-    ) == holos_tda.rips_sparse(4, cyc)
-
-
-def _check_adaptive_error(sq):
-    try:
-        holos_tda.rips_points(sq, collapse_schedule="adaptive")
-    except ValueError as error:
-        assert "collapse_edges=True" in str(error)
-    else:
-        raise AssertionError("adaptive settings without collapse_edges must raise")
 
 
 def _check_coefficients():

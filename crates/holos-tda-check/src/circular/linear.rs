@@ -156,43 +156,19 @@ pub(crate) fn check_reduction(
     Ok(())
 }
 
-pub(crate) fn component_roots(vertex_count: usize, edges: &[Edge]) -> Vec<usize> {
-    let adjacency = adjacency(vertex_count, edges);
-    let mut seen = vec![false; vertex_count];
-    let mut queue = VecDeque::new();
-    let mut roots = Vec::new();
-    for root in 0..vertex_count {
-        if seen[root] {
-            continue;
-        }
-        roots.push(root);
-        seen[root] = true;
-        queue.push_back(root);
-        while let Some(vertex) = queue.pop_front() {
-            for &neighbor in &adjacency[vertex] {
-                if !seen[neighbor] {
-                    seen[neighbor] = true;
-                    queue.push_back(neighbor);
-                }
-            }
-        }
-    }
-    roots
-}
-
-pub(crate) fn integral_divisibility(
+pub(super) fn integral_divisibility(
     vertex_count: usize,
     edges: &[Edge],
     coefficients: &BTreeMap<Edge, i64>,
-) -> Result<u64, ProofError> {
-    let potential = integral_potentials(vertex_count, edges, coefficients)?;
+) -> Result<(u64, Vec<usize>), ProofError> {
+    let (potential, roots) = integral_potentials(vertex_count, edges, coefficients)?;
     let divisor = integral_period_divisor(edges, coefficients, &potential)?;
     if divisor == 0 {
         Err(ProofError::new(
             "circular integer cocycle is the zero integer class",
         ))
     } else {
-        Ok(divisor)
+        Ok((divisor, roots))
     }
 }
 
@@ -200,55 +176,93 @@ fn integral_potentials(
     vertex_count: usize,
     edges: &[Edge],
     coefficients: &BTreeMap<Edge, i64>,
-) -> Result<Vec<Option<i64>>, ProofError> {
+) -> Result<(Vec<i64>, Vec<usize>), ProofError> {
     let adjacency = adjacency(vertex_count, edges);
-    let mut potential = vec![None; vertex_count];
+    let mut potential = vec![0i64; vertex_count];
+    // The integer potential and the harmonic gauge use the same least vertex.
+    let mut roots = vec![vertex_count; vertex_count];
     let mut queue = VecDeque::new();
     for root in 0..vertex_count {
-        if potential[root].is_some() {
+        if roots[root] != vertex_count {
             continue;
         }
-        potential[root] = Some(0i64);
+        roots[root] = root;
         queue.push_back(root);
         while let Some(u) = queue.pop_front() {
-            let base = potential[u].expect("queued vertex has a potential");
             for &v in &adjacency[u] {
-                if potential[v].is_none() {
+                if roots[v] == vertex_count {
+                    roots[v] = root;
                     let coefficient = integer_coefficient(coefficients, u, v)?;
-                    potential[v] =
-                        Some(base.checked_sub(coefficient).ok_or_else(|| {
-                            ProofError::new("circular integer potential overflows")
-                        })?);
+                    potential[v] = potential[u]
+                        .checked_sub(coefficient)
+                        .ok_or_else(|| ProofError::new("circular integer potential overflows"))?;
                     queue.push_back(v);
                 }
             }
         }
     }
-    Ok(potential)
+    Ok((potential, roots))
 }
 
 fn integral_period_divisor(
     edges: &[Edge],
     coefficients: &BTreeMap<Edge, i64>,
-    potential: &[Option<i64>],
+    potential: &[i64],
 ) -> Result<u64, ProofError> {
     let mut divisor = 0u64;
     for edge in edges {
         let coefficient = integer_coefficient(coefficients, edge.u, edge.v)?;
         let adjusted = coefficient
-            .checked_add(potential[edge.v].unwrap_or(0))
-            .and_then(|value| value.checked_sub(potential[edge.u].unwrap_or(0)))
+            .checked_add(potential[edge.v])
+            .and_then(|value| value.checked_sub(potential[edge.u]))
             .ok_or_else(|| ProofError::new("circular integer period overflows"))?;
         divisor = gcd(divisor, adjusted.unsigned_abs());
     }
     Ok(divisor)
 }
 
-pub(crate) fn relative_residual(
+pub(crate) struct CheckedPotential {
+    pub(crate) relative_residual: f64,
+    pub(crate) roots: Vec<usize>,
+}
+
+pub(crate) fn verify_harmonic_claim(
+    kind: &str,
+    edges: &[Edge],
+    coefficients: &BTreeMap<Edge, i64>,
+    divisibility: u64,
+    potential: &[f64],
+    tolerance: f64,
+) -> Result<CheckedPotential, ProofError> {
+    let (actual, roots) = integral_divisibility(potential.len(), edges, coefficients)?;
+    if actual != divisibility {
+        return Err(ProofError::new(format!(
+            "{kind} integral divisibility is wrong"
+        )));
+    }
+    let origins = (0..roots.len()).filter(|&vertex| roots[vertex] == vertex);
+    if origins.clone().any(|root| potential[root].to_bits() != 0) {
+        return Err(ProofError::new(format!(
+            "{kind} potential does not use the canonical component gauge"
+        )));
+    }
+    let relative_residual = relative_residual(edges, coefficients, potential, origins)?;
+    if relative_residual > tolerance {
+        return Err(ProofError::new(format!(
+            "{kind} relative residual {relative_residual} exceeds {tolerance}"
+        )));
+    }
+    Ok(CheckedPotential {
+        relative_residual,
+        roots,
+    })
+}
+
+fn relative_residual(
     edges: &[Edge],
     coefficients: &BTreeMap<Edge, i64>,
     potential: &[f64],
-    roots: &[usize],
+    roots: impl Iterator<Item = usize>,
 ) -> Result<f64, ProofError> {
     let mut right = vec![0.0; potential.len()];
     let mut residual = vec![0.0; potential.len()];
@@ -262,7 +276,7 @@ pub(crate) fn relative_residual(
         residual[edge.u] -= harmonic;
         residual[edge.v] += harmonic;
     }
-    for &root in roots {
+    for root in roots {
         right[root] = 0.0;
         residual[root] = 0.0;
     }

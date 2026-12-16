@@ -1,5 +1,5 @@
 from . import _core
-from ._coerce import _float_values, _points, _triplets
+from ._coerce import _condensed, _integer, _points, _rips_options, _triplets
 from .records import _class_result
 
 
@@ -8,12 +8,9 @@ def rips_points(
     max_dim=1,
     threshold=None,
     modulus=2,
-    threads=1,
+    n_jobs=1,
     factorization="off",
     collapse_edges=False,
-    collapse_schedule="serial",
-    collapse_objective="h2",
-    collapse_work_limit=None,
 ):
     """Compute Rips persistence of a Euclidean point cloud.
 
@@ -22,32 +19,21 @@ def rips_points(
             the same dimension.
         max_dim: highest homology dimension to compute.
         threshold: truncate the filtration at this scale. ``None`` uses the
-            enclosing radius.
+            enclosing radius. Classes that survive through the cutoff have
+            infinite death.
         modulus: coefficient field Z/p; must be a prime below 32768.
-        threads: reduction worker threads. 1 runs the serial engine. The
-            diagram is identical at any thread count.
+        n_jobs: reduction worker threads, or ``-1`` for every CPU the process may run on.
+            1 runs the serial engine. The diagram is identical at any worker
+            count.
         factorization: ``"auto"``, ``"off"``, or ``"force"`` for the
             vertex-biconnected sparse-graph split. The default is ``"off"``.
         collapse_edges: collapse dominated edges before the engine runs.
             The diagram is identical either way.
-        collapse_schedule: ``"serial"``, ``"ordered"``, ``"rounds"``, or
-            ``"adaptive"``. The default is ``"serial"``.
-        collapse_objective: ``"h1"`` or ``"h2"`` for the adaptive schedule.
-        collapse_work_limit: maximum adaptive removability tests. ``None``
-            runs to a fixed point.
     """
     return _core.rips_points(
-        _points(points),
-        max_dim,
-        threshold,
-        modulus,
-        threads,
-        factorization,
-        collapse_edges,
-        collapse_schedule,
-        collapse_objective,
-        collapse_work_limit,
-    )
+        *_points(points), *_rips_options(max_dim, threshold, modulus, n_jobs),
+        factorization, collapse_edges,
+    )[0]
 
 
 def rips_condensed(
@@ -55,12 +41,9 @@ def rips_condensed(
     max_dim=1,
     threshold=None,
     modulus=2,
-    threads=1,
+    n_jobs=1,
     factorization="off",
     collapse_edges=False,
-    collapse_schedule="serial",
-    collapse_objective="h2",
-    collapse_work_limit=None,
 ):
     """Compute Rips persistence of a condensed distance matrix.
 
@@ -69,17 +52,9 @@ def rips_condensed(
     distances. Other keyword arguments match ``rips_points``.
     """
     return _core.rips_condensed(
-        _float_values(data),
-        max_dim,
-        threshold,
-        modulus,
-        threads,
-        factorization,
-        collapse_edges,
-        collapse_schedule,
-        collapse_objective,
-        collapse_work_limit,
-    )
+        *_condensed(data), *_rips_options(max_dim, threshold, modulus, n_jobs),
+        factorization, collapse_edges,
+    )[0]
 
 
 def rips_sparse(
@@ -88,33 +63,22 @@ def rips_sparse(
     max_dim=1,
     threshold=None,
     modulus=2,
-    threads=1,
+    n_jobs=1,
     factorization="off",
     collapse_edges=False,
-    collapse_schedule="serial",
-    collapse_objective="h2",
-    collapse_work_limit=None,
 ):
     """Compute Rips persistence of a sparse distance matrix.
 
-    ``n`` is the vertex count. ``triplets`` are ``(i, j, distance)`` entries.
+    Vertex labels run from zero through ``n - 1``. Unused labels count as
+    isolated vertices. ``triplets`` are ``(i, j, distance)`` entries.
     Pairs not listed are absent at every scale. With ``threshold=None``, all
     listed edges enter the filtration. Other keyword arguments match
     ``rips_points``.
     """
-    return _core.rips_sparse(
-        n,
-        _triplets(triplets),
-        max_dim,
-        threshold,
-        modulus,
-        threads,
-        factorization,
-        collapse_edges,
-        collapse_schedule,
-        collapse_objective,
-        collapse_work_limit,
-    )
+    options = _rips_options(max_dim, threshold, modulus, n_jobs)
+    return _core.SparseGraph(_integer(n, "n"), *_triplets(triplets)).solve(
+        *options, factorization, collapse_edges,
+    )[0]
 
 
 def rips_points_classes(
@@ -122,12 +86,9 @@ def rips_points_classes(
     max_dim=1,
     threshold=None,
     modulus=2,
-    threads=1,
+    n_jobs=1,
     factorization="off",
     collapse_edges=False,
-    collapse_schedule="serial",
-    collapse_objective="h2",
-    collapse_work_limit=None,
 ):
     """Compute a diagram and one canonical H1 basis cocycle per positive bar.
 
@@ -138,19 +99,11 @@ def rips_points_classes(
     Automatic circular lifting requires an odd-prime ``modulus``, such as 47.
     A supplied lift supports modulus two when continuation is not requested.
     """
-    raw = _core.rips_points_classes(
-        _points(points),
-        max_dim,
-        threshold,
-        modulus,
-        threads,
-        factorization,
-        collapse_edges,
-        collapse_schedule,
-        collapse_objective,
-        collapse_work_limit,
+    raw = _core.rips_points(
+        *_points(points), *_rips_options(max_dim, threshold, modulus, n_jobs),
+        factorization, collapse_edges, classes=True,
     )
-    return _class_result(raw)
+    return _class_result(raw[:2])
 
 
 def rips_condensed_classes(
@@ -158,31 +111,20 @@ def rips_condensed_classes(
     max_dim=1,
     threshold=None,
     modulus=2,
-    threads=1,
+    n_jobs=1,
     factorization="off",
     collapse_edges=False,
-    collapse_schedule="serial",
-    collapse_objective="h2",
-    collapse_work_limit=None,
 ):
     """Compute source-bound H1 cocycles from condensed distances.
 
     Automatic circular lifting requires an odd-prime ``modulus``, such as 47.
     A supplied lift supports modulus two when continuation is not requested.
     """
-    raw = _core.rips_condensed_classes(
-        _float_values(data),
-        max_dim,
-        threshold,
-        modulus,
-        threads,
-        factorization,
-        collapse_edges,
-        collapse_schedule,
-        collapse_objective,
-        collapse_work_limit,
+    raw = _core.rips_condensed(
+        *_condensed(data), *_rips_options(max_dim, threshold, modulus, n_jobs),
+        factorization, collapse_edges, classes=True,
     )
-    return _class_result(raw)
+    return _class_result(raw[:2])
 
 
 def rips_sparse_classes(
@@ -191,29 +133,39 @@ def rips_sparse_classes(
     max_dim=1,
     threshold=None,
     modulus=2,
-    threads=1,
+    n_jobs=1,
     factorization="off",
     collapse_edges=False,
-    collapse_schedule="serial",
-    collapse_objective="h2",
-    collapse_work_limit=None,
 ):
     """Compute source-bound H1 cocycles from sparse distances.
 
     Automatic circular lifting requires an odd-prime ``modulus``, such as 47.
     A supplied lift supports modulus two when continuation is not requested.
     """
-    raw = _core.rips_sparse_classes(
-        n,
-        _triplets(triplets),
-        max_dim,
-        threshold,
-        modulus,
-        threads,
-        factorization,
-        collapse_edges,
-        collapse_schedule,
-        collapse_objective,
-        collapse_work_limit,
+    options = _rips_options(max_dim, threshold, modulus, n_jobs)
+    raw = _core.SparseGraph(_integer(n, "n"), *_triplets(triplets)).solve(
+        *options, factorization, collapse_edges, classes=True,
     )
-    return _class_result(raw)
+    return _class_result(raw[:2])
+
+
+def max_vertices(max_dim=1, modulus=2):
+    """Return the most points whose simplex indices fit the engine.
+
+    The engine numbers simplices through dimension ``max_dim + 1`` with a 64-bit
+    index. Over odd primes it stores the coefficient next to the index, which
+    leaves fewer index bits than Z/2 has. With ``max_dim=2``, Z/2 allows
+    145056 points and Z/32749 allows 10782.
+
+    The result bounds the index capacity only. It does not estimate memory
+    or running time.
+
+    Args:
+        max_dim: highest homology dimension to compute.
+        modulus: coefficient field Z/p; must be a prime below 32768.
+
+    Raises:
+        ValueError: if either argument is not an integer or ``modulus``
+            is not a prime below 32768.
+    """
+    return _core.max_vertices(_integer(max_dim, "max_dim"), _integer(modulus, "modulus"))

@@ -1,51 +1,30 @@
-use std::collections::BTreeMap;
+use crate::{MODULUS_LIMIT, ProofBar, ProofError, ProofLimits, Reader, is_prime};
 
-use sha2::{Digest, Sha256};
-
-use crate::{ProofBar, ProofError, ProofLimits, Reader, is_prime};
-
-use super::model::{ChangeColumn, DecodedExplicit, Simplex, Term};
+use super::model::{ChangeColumn, DecodedExplicit, Simplex, Term, compare_bars};
 use super::proof_error;
 
 pub(super) const MAGIC: &[u8; 8] = b"HOLOSEXP";
 const VERSION: u16 = 1;
-const F64_BITS_CODEC: u8 = 1;
-const MODULUS_LIMIT: u32 = 32_768;
 const WIRE_USIZE_BYTES: usize = 8;
 const CHANGE_TERM_BYTES: usize = WIRE_USIZE_BYTES + 4;
 const BAR_BYTES: usize = 3 * WIRE_USIZE_BYTES;
 
 pub(super) fn decode(bytes: &[u8], limits: ProofLimits) -> Result<DecodedExplicit, ProofError> {
-    let (payload, _) = decode_digest(bytes, limits.max_bytes)?;
-    decode_payload(payload, limits)
-}
-
-fn decode_digest(bytes: &[u8], maximum: usize) -> Result<(&[u8], [u8; 32]), ProofError> {
-    if bytes.len() < 32 || bytes.len() > maximum {
-        return Err(proof_error(
-            "explicit certificate is truncated or exceeds its byte limit",
-        ));
-    }
-    let payload_length = bytes.len() - 32;
-    let expected: [u8; 32] = Sha256::digest(&bytes[..payload_length]).into();
-    let digest: [u8; 32] = bytes[payload_length..]
-        .try_into()
-        .expect("32-byte explicit certificate digest");
-    if digest != expected {
-        return Err(proof_error(
-            "explicit certificate digest does not match its bytes",
-        ));
-    }
-    Ok((&bytes[..payload_length], digest))
-}
-
-fn decode_payload(payload: &[u8], limits: ProofLimits) -> Result<DecodedExplicit, ProofError> {
-    let mut reader = Reader::new(payload);
-    decode_prefix(&mut reader)?;
+    let (mut reader, _) = Reader::from_envelope(
+        bytes,
+        limits.max_bytes,
+        b"",
+        "explicit certificate is truncated or exceeds its byte limit",
+        "explicit certificate digest does not match its bytes",
+    )?;
+    reader.require_header(
+        MAGIC,
+        VERSION,
+        "explicit certificate envelope version is unsupported",
+    )?;
     let max_homology_dimension =
         reader.bounded_usize("homology dimension", limits.max_dimension)?;
-    let modulus = reader.u32()?;
-    validate_modulus(modulus)?;
+    let modulus = decode_modulus(&mut reader)?;
     let labels = decode_labels(&mut reader, limits.max_vertices)?;
     let complex = decode_complex(&mut reader, &labels, max_homology_dimension, limits)?;
     let (columns, change_terms) = decode_columns(
@@ -56,7 +35,7 @@ fn decode_payload(payload: &[u8], limits: ProofLimits) -> Result<DecodedExplicit
         limits,
     )?;
     let bars = decode_bars(&mut reader, max_homology_dimension, limits.max_bars)?;
-    finish_payload(&reader)?;
+    reader.finish("explicit certificate has trailing payload bytes")?;
     Ok(DecodedExplicit {
         max_homology_dimension,
         modulus,
@@ -68,31 +47,14 @@ fn decode_payload(payload: &[u8], limits: ProofLimits) -> Result<DecodedExplicit
     })
 }
 
-fn decode_prefix(reader: &mut Reader<'_>) -> Result<(), ProofError> {
-    if reader.take(8)? != MAGIC || reader.u16()? != VERSION || reader.u8()? != F64_BITS_CODEC {
-        return Err(proof_error(
-            "explicit certificate envelope version is unsupported",
-        ));
-    }
-    Ok(())
-}
-
-fn finish_payload(reader: &Reader<'_>) -> Result<(), ProofError> {
-    if reader.remaining() != 0 {
-        return Err(proof_error(
-            "explicit certificate has trailing payload bytes",
-        ));
-    }
-    Ok(())
-}
-
-fn validate_modulus(modulus: u32) -> Result<(), ProofError> {
-    if !is_prime(u64::from(modulus)) || modulus >= MODULUS_LIMIT {
+fn decode_modulus(reader: &mut Reader<'_>) -> Result<u32, ProofError> {
+    let modulus = reader.u32()?;
+    if !is_prime(u64::from(modulus)) || u64::from(modulus) >= MODULUS_LIMIT {
         return Err(proof_error(
             "explicit certificate modulus must be a prime below 32768",
         ));
     }
-    Ok(())
+    Ok(modulus)
 }
 
 fn decode_labels(reader: &mut Reader<'_>, maximum: usize) -> Result<Vec<usize>, ProofError> {
@@ -116,7 +78,7 @@ fn decode_complex(
     max_homology_dimension: usize,
     limits: ProofLimits,
 ) -> Result<Vec<Vec<Simplex>>, ProofError> {
-    let dimension_count = decode_complex_header(reader, max_homology_dimension, limits)?;
+    let dimension_count = decode_complex_header(reader, max_homology_dimension)?;
     let mut work = SimplexWork::default();
     let complex = (0..dimension_count)
         .map(|dimension| {
@@ -132,16 +94,11 @@ fn decode_complex(
 fn decode_complex_header(
     reader: &mut Reader<'_>,
     max_homology_dimension: usize,
-    limits: ProofLimits,
 ) -> Result<usize, ProofError> {
-    let dimension_limit = limits
-        .max_dimension
-        .checked_add(2)
-        .ok_or_else(|| proof_error("explicit dimension limit overflows"))?;
-    let dimension_count = reader.bounded_usize("simplex dimension count", dimension_limit)?;
     let expected_dimensions = max_homology_dimension
         .checked_add(2)
         .ok_or_else(|| proof_error("explicit simplex dimension count overflows"))?;
+    let dimension_count = reader.bounded_usize("simplex dimension count", expected_dimensions)?;
     if dimension_count != expected_dimensions {
         return Err(proof_error(
             "explicit simplex dimension count is not canonical",
@@ -285,30 +242,23 @@ fn validate_vertex_simplices(labels: &[usize], vertices: &[Simplex]) -> Result<(
 }
 
 fn validate_faces(complex: &[Vec<Simplex>]) -> Result<(), ProofError> {
-    let grades = complex
-        .iter()
-        .flatten()
-        .map(|simplex| (simplex.vertices.clone(), simplex.grade))
-        .collect::<BTreeMap<_, _>>();
-    for simplex in complex.iter().skip(1).flatten() {
-        validate_simplex_faces(simplex, &grades)?;
+    let mut scratch = Vec::new();
+    for dimensions in complex.windows(2) {
+        for simplex in &dimensions[1] {
+            simplex.try_for_each_face(&mut scratch, |_, face| {
+                validate_face(face, &dimensions[0], simplex.grade)
+            })?;
+        }
     }
     Ok(())
 }
 
-fn validate_simplex_faces(
-    simplex: &Simplex,
-    grades: &BTreeMap<Vec<usize>, f64>,
-) -> Result<(), ProofError> {
-    for removed in 0..simplex.vertices.len() {
-        let mut face = simplex.vertices.clone();
-        face.remove(removed);
-        let Some(&grade) = grades.get(&face) else {
-            return Err(proof_error("explicit simplex boundary omits a face"));
-        };
-        if grade > simplex.grade {
-            return Err(proof_error("explicit face appears after its coface"));
-        }
+fn validate_face(face: &[usize], faces: &[Simplex], coface_grade: f64) -> Result<(), ProofError> {
+    let position = faces
+        .binary_search_by(|simplex| simplex.vertices.as_slice().cmp(face))
+        .map_err(|_| proof_error("explicit simplex boundary omits a face"))?;
+    if faces[position].grade > coface_grade {
+        return Err(proof_error("explicit face appears after its coface"));
     }
     Ok(())
 }
@@ -440,16 +390,16 @@ fn bars_are_canonical(bars: &[ProofBar]) -> bool {
         .all(|pair| compare_bars(&pair[0], &pair[1]).is_le())
 }
 
-fn compare_bars(left: &ProofBar, right: &ProofBar) -> std::cmp::Ordering {
-    left.dimension
-        .cmp(&right.dimension)
-        .then(left.birth.total_cmp(&right.birth))
-        .then(left.death.total_cmp(&right.death))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn simplex(vertices: &[usize], grade: f64) -> Simplex {
+        Simplex {
+            vertices: vertices.to_vec(),
+            grade,
+        }
+    }
 
     #[test]
     fn label_count_requires_minimum_encoded_bytes() {
@@ -461,5 +411,45 @@ mod tests {
                 .message()
                 .contains("vertex labels requires at least 8 bytes")
         );
+    }
+
+    #[test]
+    fn canonical_tetrahedron_visits_and_validates_all_four_faces() {
+        let tetrahedron = simplex(&[0, 1, 2, 3], 3.0);
+        let mut scratch = Vec::new();
+        let mut faces = Vec::new();
+        tetrahedron
+            .try_for_each_face(&mut scratch, |removed, face| {
+                faces.push((removed, face.to_vec()));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            faces,
+            vec![
+                (0, vec![1, 2, 3]),
+                (1, vec![0, 2, 3]),
+                (2, vec![0, 1, 3]),
+                (3, vec![0, 1, 2]),
+            ]
+        );
+
+        let complex = vec![
+            (0..4).map(|vertex| simplex(&[vertex], 0.0)).collect(),
+            [[0, 1], [0, 2], [0, 3], [1, 2], [1, 3], [2, 3]]
+                .into_iter()
+                .map(|vertices| simplex(&vertices, 1.0))
+                .collect(),
+            [[0, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3]]
+                .into_iter()
+                .map(|vertices| simplex(&vertices, 2.0))
+                .collect(),
+            vec![tetrahedron],
+        ];
+        validate_faces(&complex).unwrap();
+
+        let mut missing_face = complex;
+        missing_face[2].remove(0);
+        assert!(validate_faces(&missing_face).is_err());
     }
 }

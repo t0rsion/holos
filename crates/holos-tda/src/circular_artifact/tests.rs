@@ -61,12 +61,36 @@ fn coordinate_and_identity_continuation_encode() {
     assert_eq!(pair.summary().states, 2);
     assert!(pair.summary().continuation);
     let pair_bytes = pair.encode().unwrap();
+    let (computed, result) = CircularCoordinateArtifact::build_continuation(
+        &graph,
+        &coordinate,
+        &graph,
+        CircularCoordinateParams::default(),
+    )
+    .unwrap();
+    assert_eq!(result, continuation);
+    assert_eq!(computed.encode().unwrap(), pair_bytes);
     assert!(pair_bytes.len() > single_bytes.len());
     let checked = verify_circular_coordinate(&pair_bytes, CircularProofLimits::default()).unwrap();
     assert_eq!(
         checked.continuation,
         Some(holos_tda_check::VerifiedCircularContinuationKind::Unique)
     );
+    assert_eq!(checked.coordinates, 2);
+    for index in 0..2 {
+        let mut incomplete = pair.clone();
+        incomplete.states[index].coordinate = None;
+        let bytes = incomplete.encode().unwrap();
+        assert!(verify_circular_coordinate(&bytes, CircularProofLimits::default()).is_err());
+    }
+    let mut wrong_target = pair.clone();
+    wrong_target.states[1]
+        .coordinate
+        .as_mut()
+        .unwrap()
+        .divisibility += 1;
+    let bytes = wrong_target.encode().unwrap();
+    assert!(verify_circular_coordinate(&bytes, CircularProofLimits::default()).is_err());
 
     let mut mutated = single_bytes;
     let middle = mutated.len() / 2;
@@ -76,11 +100,20 @@ fn coordinate_and_identity_continuation_encode() {
     strict.max_tolerance = coordinate.tolerance / 2.0;
     assert!(verify_circular_coordinate(&pair_bytes, strict).is_err());
 
-    let mut excessive_tolerance = single.clone();
-    excessive_tolerance.tolerance = 1.0;
-    let bytes = excessive_tolerance.encode().unwrap();
-    let error = verify_circular_coordinate(&bytes, CircularProofLimits::default()).unwrap_err();
+    let mut loose = coordinate.clone();
+    loose.tolerance = 1e-6;
+    loose.potential[1] += 1e-7;
+    loose.phase.clear();
+    loose.relative_residual = f64::NAN;
+    let bytes = CircularCoordinateArtifact::from_coordinate(&graph, &loose)
+        .unwrap()
+        .encode()
+        .unwrap();
+    let mut limits = CircularProofLimits::default();
+    let error = verify_circular_coordinate(&bytes, limits).unwrap_err();
     assert!(error.to_string().contains("tolerance"));
+    limits.max_tolerance = loose.tolerance;
+    verify_circular_coordinate(&bytes, limits).unwrap();
 
     let mut zero_multiplier = single;
     zero_multiplier.states[0]
@@ -130,6 +163,9 @@ fn checker_rejects_each_coordinate_claim_family() {
     let mut candidate = artifact.clone();
     candidate.states[0].edges.pop();
     rejects(candidate);
+    let mut candidate = artifact.clone();
+    candidate.states[0].coordinate = None;
+    rejects(candidate);
 
     fn coordinate_of(candidate: &mut CircularCoordinateArtifact) -> &mut CircularCoordinate {
         candidate.states[0].coordinate.as_mut().unwrap()
@@ -160,9 +196,8 @@ fn checker_rejects_each_coordinate_claim_family() {
     rejects(candidate);
 }
 
-#[test]
-fn checker_enforces_each_circular_collection_limit() {
-    let graph = SparseDistanceMatrix::from_triplets(
+fn disconnected_graph() -> SparseDistanceMatrix {
+    SparseDistanceMatrix::from_triplets(
         8,
         &[
             (0, 1, 1.0),
@@ -174,7 +209,64 @@ fn checker_enforces_each_circular_collection_limit() {
             (4, 6, 1.0),
         ],
     )
-    .unwrap();
+    .unwrap()
+}
+
+#[test]
+fn constructors_reject_invalid_coordinate_claims() {
+    let graph = disconnected_graph();
+    let explained =
+        rips_persistence_with_classes_sparse(&graph, &RipsParams::new(1).with_modulus(47)).unwrap();
+    let params = CircularCoordinateParams::default();
+    let coordinate =
+        circular_coordinate_for_class(&graph, explained.classes().next().unwrap(), params).unwrap();
+    let continuation = continue_circular_coordinate(&graph, &coordinate, &graph, params).unwrap();
+    let bind = |old: &CircularCoordinate, saved: &crate::CircularCoordinateContinuation| {
+        CircularCoordinateArtifact::from_continuation(&graph, old, &graph, saved, params.cohomology)
+    };
+    let rejects = |claim: &str, change: fn(&mut CircularCoordinate)| {
+        let mut old = coordinate.clone();
+        change(&mut old);
+        let mut saved = continuation.clone();
+        change(saved.coordinate.as_mut().unwrap());
+        let single = CircularCoordinateArtifact::from_coordinate(&graph, &old);
+        let built = CircularCoordinateArtifact::build_continuation(&graph, &old, &graph, params);
+        assert!(single.is_err(), "single coordinate accepted {claim}");
+        assert!(built.is_err(), "computed continuation accepted {claim}");
+        assert!(
+            bind(&old, &continuation).is_err(),
+            "old state accepted {claim}"
+        );
+        assert!(
+            bind(&coordinate, &saved).is_err(),
+            "new state accepted {claim}"
+        );
+    };
+    rejects("zero multiplier", |c| c.field_multiplier = 0);
+    rejects("wrong multiplier", |c| c.field_multiplier = 2);
+    rejects("wrong divisibility", |c| c.divisibility += 1);
+    rejects("wrong reduction", |c| c.integral[0].coefficient *= 2);
+    rejects("nonclosed lift", |c| {
+        // A multiple of the modulus around the triangle preserves reduction and divergence.
+        for (u, v, coefficient) in [(4, 5, 47), (4, 6, -47), (5, 6, 47)] {
+            c.integral
+                .push(crate::IntegralCocycleTerm { u, v, coefficient });
+        }
+    });
+    rejects("short potential", |c| c.potential.clear());
+    rejects("nonfinite potential", |c| c.potential[1] = f64::NAN);
+    rejects("excess residual", |c| c.potential[1] += 0.25);
+    rejects("negative zero at a root", |c| c.potential[4] = -0.0);
+    rejects("wrong gauge at an isolated vertex", |c| {
+        c.potential[7] = 1.0
+    });
+    rejects("zero tolerance", |c| c.tolerance = 0.0);
+    rejects("nonfinite tolerance", |c| c.tolerance = f64::NAN);
+}
+
+#[test]
+fn checker_enforces_each_circular_collection_limit() {
+    let graph = disconnected_graph();
     let explained =
         rips_persistence_with_classes_sparse(&graph, &RipsParams::new(1).with_modulus(47)).unwrap();
     let coordinate = circular_coordinate_for_class(
@@ -209,9 +301,37 @@ fn checker_enforces_each_circular_collection_limit() {
     let mut limits = CircularProofLimits::default();
     limits.proof.max_terms = 0;
     rejects(limits);
+
+    // Seven edges and one triangle have 2 * 7 + 3 incidences.
+    limits.proof.max_terms = 17;
+    verify_circular_coordinate(&bytes, limits).unwrap();
+    limits.proof.max_terms = 16;
+    let error = verify_circular_coordinate(&bytes, limits).unwrap_err();
+    assert!(
+        error.to_string().contains("cohomology incidence count"),
+        "{error}"
+    );
     let mut limits = CircularProofLimits::default();
     limits.max_tolerance = coordinate.tolerance / 2.0;
     rejects(limits);
+}
+
+#[test]
+fn checker_counts_triangles_across_both_circular_states() {
+    let graph = disconnected_graph();
+    let explained =
+        rips_persistence_with_classes_sparse(&graph, &RipsParams::new(1).with_modulus(47)).unwrap();
+    let params = CircularCoordinateParams::default();
+    let source =
+        circular_coordinate_for_class(&graph, explained.classes().next().unwrap(), params).unwrap();
+    let (pair, _) =
+        CircularCoordinateArtifact::build_continuation(&graph, &source, &graph, params).unwrap();
+    let bytes = pair.encode().unwrap();
+    let mut limits = CircularProofLimits::default();
+    limits.proof.max_triangles = 1;
+    assert!(verify_circular_coordinate(&bytes, limits).is_err());
+    limits.proof.max_triangles = 2;
+    verify_circular_coordinate(&bytes, limits).unwrap();
 }
 
 #[test]
@@ -316,6 +436,18 @@ fn checker_reconstructs_each_continuation_status() {
                 .is_err()
         );
         if expected == holos_tda_check::VerifiedCircularContinuationKind::Ambiguous {
+            let mut claim = continuation;
+            claim.topology.ambiguity.clear();
+            assert!(
+                CircularCoordinateArtifact::from_continuation(
+                    &old_graph,
+                    &old_coordinate,
+                    &new_graph,
+                    &claim,
+                    CohomologyLimits::default(),
+                )
+                .is_err()
+            );
             let mut changed = artifact;
             changed.continuation.as_mut().unwrap().ambiguity.clear();
             assert!(
@@ -377,4 +509,41 @@ fn checker_accepts_a_nonunit_continued_class_vector() {
         checked.continuation,
         Some(holos_tda_check::VerifiedCircularContinuationKind::Unique)
     );
+}
+
+#[test]
+fn constructors_reject_a_changed_class_or_continuation() {
+    let graph = cycle_graph();
+    let explained =
+        rips_persistence_with_classes_sparse(&graph, &RipsParams::new(1).with_modulus(47)).unwrap();
+    let params = CircularCoordinateParams::default();
+    let coordinate =
+        circular_coordinate_for_class(&graph, explained.classes().next().unwrap(), params).unwrap();
+    let continuation = continue_circular_coordinate(&graph, &coordinate, &graph, params).unwrap();
+    let build = |claim: &crate::CircularCoordinateContinuation| {
+        CircularCoordinateArtifact::from_continuation(
+            &graph,
+            &coordinate,
+            &graph,
+            claim,
+            params.cohomology,
+        )
+    };
+    let mut changed = coordinate.clone();
+    changed.class[0].coefficient = 47 - changed.class[0].coefficient;
+    assert!(CircularCoordinateArtifact::from_coordinate(&graph, &changed).is_err());
+    assert!(
+        CircularCoordinateArtifact::build_continuation(&graph, &changed, &graph, params).is_err()
+    );
+    let mut changed = continuation.clone();
+    changed.topology.old[0].coefficient = 47 - changed.topology.old[0].coefficient;
+    assert!(build(&changed).is_err());
+    let mut changed = continuation.clone();
+    changed.coordinate.as_mut().unwrap().source.clear();
+    assert!(build(&changed).is_err());
+    let mut changed = continuation;
+    changed.topology.kind = CohomologyContinuationKind::NoExtension;
+    changed.topology.new.clear();
+    changed.coordinate = None;
+    assert!(build(&changed).is_err());
 }

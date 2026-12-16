@@ -313,7 +313,7 @@ pub(crate) fn check_breaks(
 pub(crate) fn check_graph(label: &str, sparse: &SparseDistanceMatrix, max_dim: usize) {
     let dense = densify(sparse);
     let n = sparse.len();
-    let bt = BinomialTable::new(n.max(1), max_dim + 2).unwrap();
+    let bt = BinomialTable::new(n.max(1), max_dim + 2, 2).unwrap();
     for (simplex, verts, dim) in simplices(&dense, &bt, max_dim) {
         check_bits(label, sparse, &dense, &bt, simplex, &verts, dim);
         check_bounded(label, sparse, &dense, &bt, simplex, &verts, dim);

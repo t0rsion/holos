@@ -1,5 +1,6 @@
 use rayon::prelude::*;
 
+use crate::adjacency::Rows;
 use crate::budget::Region;
 use crate::distances::Distances;
 use crate::field::Coeffs;
@@ -7,40 +8,165 @@ use crate::simplex::Simplex;
 use crate::union_find::UnionFind;
 use crate::{Bar, Diagram};
 
-use super::model::Dim0Walk;
+use super::sweep::distinct_weights;
 use super::{Engine, PairScratch, Pairing};
 
-const DIM0_ROWS_BLOCK: usize = 8192;
-const DIM0_ROWS_BLOCK_SERIAL: usize = 512;
+/// The fewest cycle edges that justify allocating activation rows.
+const MIN_CYCLE_EDGES: usize = 1024;
+
+// A forest takes at most n - 1 edges. The three triangle bitmaps
+// together cost at most 3/8 of the edge order.
+pub(crate) fn use_triangle_rows(n: usize, edges: usize) -> bool {
+    edges.saturating_sub(n.saturating_sub(1)) >= MIN_CYCLE_EDGES
+        && n.saturating_mul(n.div_ceil(64)) <= edges / 4
+}
+
+/// At equal diameters, descending (v, u) orders edges by decreasing
+/// combinadic rank C(v, 2) + u because 0 <= u < v.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(transparent)]
+pub(crate) struct EdgeKey(u128);
+
+impl EdgeKey {
+    pub(crate) fn new(u: usize, v: usize, diameter: f64) -> Self {
+        debug_assert!(u < v && u32::try_from(v).is_ok());
+        debug_assert!(diameter.is_finite() && diameter.is_sign_positive());
+        let endpoints = ((v as u64) << 32) | u as u64;
+        Self((u128::from(diameter.to_bits()) << 64) | u128::from(!endpoints))
+    }
+
+    /// Order the finite edges through the cutoff and find the first excluded weight.
+    pub(crate) fn through(dist: &impl Distances, cutoff: f64) -> (Vec<Self>, f64) {
+        let mut above = f64::INFINITY;
+        let mut edges = Vec::new();
+        dist.for_each_edge(|v, u, w| {
+            if w.is_finite() && w <= cutoff {
+                edges.push(EdgeKey::new(u, v, w));
+            } else {
+                above = above.min(w);
+            }
+        });
+        edges.sort_unstable();
+        (edges, above)
+    }
+
+    pub(super) fn same_diameter(&self, other: &Self) -> bool {
+        self.0 >> 64 == other.0 >> 64
+    }
+
+    pub(crate) fn diameter(self) -> f64 {
+        f64::from_bits((self.0 >> 64) as u64)
+    }
+
+    pub(crate) fn vertices(self) -> [usize; 2] {
+        let endpoints = !(self.0 as u64);
+        [endpoints as u32 as usize, (endpoints >> 32) as usize]
+    }
+
+    pub(crate) fn index(self) -> u64 {
+        let [u, v] = self.vertices();
+        let v = v as u64;
+        v * (v - 1) / 2 + u as u64
+    }
+
+    fn simplex(self) -> Simplex {
+        Simplex {
+            diameter: self.diameter(),
+            index: self.index(),
+        }
+    }
+
+    pub(super) fn closed_rows(n: usize, edges: &[Self]) -> Rows {
+        let mut graph = Rows::new(n);
+        Self::activate(edges, &mut graph);
+        for v in 0..n {
+            graph.flip(v, v);
+        }
+        graph
+    }
+
+    pub(super) fn activate(group: &[Self], rows: &mut Rows) {
+        for key in group {
+            let [u, v] = key.vertices();
+            rows.set(u, v);
+        }
+    }
+}
 
 impl<'a, C: Coeffs + Sync, D: Distances + Sync> Engine<'a, C, D> {
     /// Emit the dim-0 bars with one union-find pass and return the dim-1
-    /// columns (cycle edges), sorted for reduction (diameter descending,
-    /// index ascending).
+    /// columns (cycle edges) and their worker budget. Columns follow
+    /// reduction order (diameter descending, index ascending).
     ///
-    /// The pass has four steps: sort the edges once, walk them in that order
-    /// with the union-find, test each cycle edge for a zero-apparent cofacet,
-    /// and keep the accepted edges in the walk order. The walk stays serial,
-    /// because its result depends on the order. On one thread the test runs
-    /// inside the walk. With workers it runs after the walk, on the pool.
-    pub(super) fn dim0_pairs(&self, edges: &[Simplex], diagram: &mut Diagram) -> Vec<Simplex> {
-        let sorted = self.sorted_edge_keys(edges);
-        let cycle_bound = edges.len().saturating_sub(self.n.saturating_sub(1));
-        if let Some(adjacency) = &self.adjacency {
-            return self.dim0_pairs_by_rows(&sorted, adjacency, diagram);
+    /// The union-find walk stays serial because its result depends on edge
+    /// order. The apparent-pair tests can run on the worker pool.
+    pub(super) fn dim0_pairs(
+        &mut self,
+        diagram: &mut Diagram,
+        tree_edges: Option<&mut Vec<u64>>,
+        h1_serial: bool,
+    ) -> (Vec<Simplex>, usize) {
+        let sorted = self.sorted_edge_keys();
+        let columns = self.walk_sorted_edges(&sorted, diagram, tree_edges);
+        if D::DENSE && !columns.is_empty() {
+            self.index_triangles(&sorted);
         }
-        let defer = self.workers(Region::Prefilter, cycle_bound) > 1;
-        let mut walk = self.walk_dim0_edges(&sorted, defer, diagram);
-        self.emit_essential_h0(&mut walk.union_find, diagram);
-        if defer {
-            walk.columns = self.dim0_columns(walk.cycles);
-        }
-        walk.columns.reverse();
-        walk.columns
+        let workers = if h1_serial {
+            1
+        } else {
+            self.workers(Region::Reduce, columns.len())
+        };
+        let slots = self.matrix_slots(sorted.len());
+        self.min_sweep_entries = columns
+            .last()
+            .filter(|edge| {
+                2.0 * edge.diameter < self.effective_threshold.min(self.dist.max_distance())
+            })
+            .and_then(|_| self.sweep_threshold(&sorted, workers));
+        // H2 and H3 assemble serially with at most two matrices.
+        let assemble = matches!(self.max_dim, 2 | 3) && slots >= 2;
+        self.edge_order = (self.min_sweep_entries.is_some() || assemble).then_some(sorted);
+        (columns, workers)
     }
 
-    pub(super) fn sorted_edge_keys(&self, edges: &[Simplex]) -> Vec<u128> {
-        let mut sorted: Vec<_> = edges.iter().map(|&edge| edge_key(edge)).collect();
+    fn walk_sorted_edges(
+        &self,
+        sorted: &[EdgeKey],
+        diagram: &mut Diagram,
+        tree_edges: Option<&mut Vec<u64>>,
+    ) -> Vec<Simplex> {
+        let cycle_bound = sorted.len().saturating_sub(self.n.saturating_sub(1));
+        let workers = self.workers(Region::Prefilter, cycle_bound);
+        let mut union_find = UnionFind::new(self.n);
+        let mut columns = Vec::new();
+        let row_words = self.n.saturating_mul(self.n.div_ceil(64));
+        if self.max_dim > 0
+            && self.params.use_apparent_pairs
+            && self.params.use_adjacency_rows
+            && cycle_bound >= MIN_CYCLE_EDGES
+            && row_words <= sorted.len() * 2
+        {
+            self.walk_edges_by_rows(sorted, &mut union_find, diagram, &mut columns, tree_edges);
+        } else {
+            self.walk_edges_by_cofacets(
+                sorted,
+                workers,
+                &mut union_find,
+                diagram,
+                &mut columns,
+                tree_edges,
+            );
+        }
+        self.emit_essential_h0(&mut union_find, diagram);
+        columns.reverse();
+        columns
+    }
+
+    pub(super) fn sorted_edge_keys(&self) -> Vec<EdgeKey> {
+        // Sparse matrices bound n by u32::MAX. A dense matrix with a larger
+        // vertex label would exceed the maximum length of a Vec<f64>.
+        assert!(u32::try_from(self.n.saturating_sub(1)).is_ok());
+        let mut sorted = self.edge_data(EdgeKey::new);
         match &self.pool {
             Some(pool) if self.workers(Region::Sort, sorted.len()) > 1 => {
                 pool.install(|| sorted.par_sort_unstable())
@@ -50,42 +176,68 @@ impl<'a, C: Coeffs + Sync, D: Distances + Sync> Engine<'a, C, D> {
         sorted
     }
 
-    pub(super) fn walk_dim0_edges(
+    fn walk_edges_by_cofacets(
         &self,
-        sorted: &[u128],
-        defer: bool,
+        sorted: &[EdgeKey],
+        workers: usize,
+        union_find: &mut UnionFind,
         diagram: &mut Diagram,
-    ) -> Dim0Walk {
-        let mut uf = UnionFind::new(self.n);
-        let mut cycles: Vec<(Simplex, [usize; 2])> = Vec::new();
-        let mut columns = Vec::new();
-        let mut verts = Vec::new();
-        let mut pairs = PairScratch::default();
-        for &key in sorted {
-            let e = edge_from_key(key);
-            self.bt.unrank(e.index, 1, self.n, &mut verts);
-            let (ru, rv) = (uf.find(verts[0]), uf.find(verts[1]));
-            if ru != rv {
-                emit_dim0_pair(e, diagram);
-                uf.link(ru, rv);
-            } else if self.max_dim > 0 {
-                if defer {
-                    // Carry the vertices, so the deferred test does not
-                    // decode the edge a second time.
-                    cycles.push((e, [verts[0], verts[1]]));
-                } else if self.is_dim0_column(&verts, e, &mut pairs) {
-                    columns.push(e);
-                }
+        columns: &mut Vec<Simplex>,
+        tree_edges: Option<&mut Vec<u64>>,
+    ) {
+        let apparent = self.max_dim > 0 && self.params.use_apparent_pairs;
+        let distinct = apparent && distinct_weights(sorted);
+        let keep_edge = |pairs: &mut PairScratch, key: EdgeKey| {
+            if !apparent {
+                return true;
             }
-        }
-        Dim0Walk {
-            union_find: uf,
-            cycles,
-            columns,
+            // With distinct weights, a triangle entering with this edge
+            // has no other facet of the same diameter.
+            if distinct {
+                return self
+                    .zero_pivot_cofacet_with(&key.vertices(), key.simplex(), 1)
+                    .is_none();
+            }
+            self.zero_apparent(&key.vertices(), key.simplex(), 1, Pairing::Cofacet, pairs)
+                .is_none()
+        };
+        let defer = apparent && workers > 1;
+        let mut cycles = Vec::new();
+        let mut pairs = PairScratch::default();
+        self.walk_edges(sorted, union_find, diagram, tree_edges, |key| {
+            if defer {
+                cycles.push(key);
+            } else if keep_edge(&mut pairs, key) {
+                columns.push(key.simplex());
+            }
+        });
+        if defer {
+            let workers = self.workers(Region::Prefilter, cycles.len());
+            self.filter_cycle_edges(&cycles, workers, &mut Vec::new(), columns, keep_edge);
         }
     }
 
-    pub(super) fn emit_essential_h0(&self, union_find: &mut UnionFind, diagram: &mut Diagram) {
+    fn walk_edges(
+        &self,
+        edges: &[EdgeKey],
+        union_find: &mut UnionFind,
+        diagram: &mut Diagram,
+        mut tree_edges: Option<&mut Vec<u64>>,
+        mut visit_cycle: impl FnMut(EdgeKey),
+    ) {
+        for &key in edges {
+            let [u, v] = key.vertices();
+            let (ru, rv) = (union_find.find(u), union_find.find(v));
+            if ru != rv {
+                emit_dim0_pair(key, diagram, tree_edges.as_deref_mut());
+                union_find.link(ru, rv);
+            } else if self.max_dim > 0 {
+                visit_cycle(key);
+            }
+        }
+    }
+
+    fn emit_essential_h0(&self, union_find: &mut UnionFind, diagram: &mut Diagram) {
         for vertex in 0..self.n {
             if union_find.find(vertex) == vertex {
                 diagram.bars.push(Bar {
@@ -97,135 +249,75 @@ impl<'a, C: Coeffs + Sync, D: Distances + Sync> Engine<'a, C, D> {
         }
     }
 
-    /// The dim-0 walk with the apparent test on activation rows. The walk
-    /// takes the sorted edges in blocks closed at a diameter boundary: it
-    /// first sets the bit of every edge of the block in both ends' rows, then
-    /// it walks the block. Rows may also hold later edges in the block; the
-    /// test checks each candidate against the diameter under test. For a
-    /// cycle edge `(u, v)` the largest common bit of the two rows with both
-    /// other edges at or below the diameter is the youngest cofacet of equal
-    /// diameter. The facet check reads at most two distances from
-    /// `adjacency`. The columns and their order are those of the plain walk.
-    pub(super) fn dim0_pairs_by_rows(
+    /// At a distinct diameter the new edge is the only possible
+    /// maximum facet. Any common neighbor gives an apparent pair.
+    fn walk_edges_by_rows(
         &self,
-        sorted: &[u128],
-        adjacency: &crate::adjacency::Adjacency,
-        diagram: &mut Diagram,
-    ) -> Vec<Simplex> {
-        let cycle_bound = sorted.len().saturating_sub(self.n.saturating_sub(1));
-        let workers = self.workers(Region::Prefilter, cycle_bound);
-        // Serial blocks are small: the walk pays a loop per block, and a
-        // large block gives the serial test more candidates above the
-        // diameter to reject.
-        let block = if workers > 1 {
-            DIM0_ROWS_BLOCK
-        } else {
-            DIM0_ROWS_BLOCK_SERIAL
-        };
-        let mut rows = crate::adjacency::Rows::new(self.n);
-        let mut uf = UnionFind::new(self.n);
-        let mut columns = Vec::new();
-        let mut verts = Vec::new();
-        let mut ends: Vec<[usize; 2]> = Vec::new();
-        let mut cycles: Vec<(Simplex, [usize; 2])> = Vec::new();
-        let mut keep: Vec<u8> = Vec::new();
-        let mut start = 0;
-        while start < sorted.len() {
-            let end = row_block_end(sorted, start, block);
-            self.decode_dim0_ends(&sorted[start..end], workers, &mut ends, &mut verts);
-            for uv in &ends {
-                rows.set(uv[0], uv[1]);
-            }
-            cycles.clear();
-            self.walk_dim0_row_block(
-                &sorted[start..end],
-                &ends,
-                workers,
-                adjacency,
-                &rows,
-                &mut uf,
-                diagram,
-                &mut cycles,
-                &mut columns,
-            );
-            self.filter_row_cycles(adjacency, &rows, workers, &cycles, &mut keep, &mut columns);
-            start = end;
-        }
-        self.emit_essential_h0(&mut uf, diagram);
-        columns.reverse();
-        columns
-    }
-
-    pub(super) fn decode_dim0_ends(
-        &self,
-        keys: &[u128],
-        workers: usize,
-        ends: &mut Vec<[usize; 2]>,
-        vertices: &mut Vec<usize>,
-    ) {
-        ends.clear();
-        if workers > 1 {
-            ends.resize(keys.len(), [0, 0]);
-            let chunk = (keys.len() / (workers * 4)).clamp(64, 4096);
-            self.install(|| {
-                ends.par_chunks_mut(chunk)
-                    .zip(keys.par_chunks(chunk))
-                    .for_each_init(Vec::new, |vertices, (slots, part)| {
-                        for (slot, &key) in slots.iter_mut().zip(part) {
-                            self.bt
-                                .unrank(edge_from_key(key).index, 1, self.n, vertices);
-                            *slot = [vertices[0], vertices[1]];
-                        }
-                    });
-            });
-        } else {
-            for &key in keys {
-                self.bt
-                    .unrank(edge_from_key(key).index, 1, self.n, vertices);
-                ends.push([vertices[0], vertices[1]]);
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn walk_dim0_row_block(
-        &self,
-        keys: &[u128],
-        ends: &[[usize; 2]],
-        workers: usize,
-        adjacency: &crate::adjacency::Adjacency,
-        rows: &crate::adjacency::Rows,
+        sorted: &[EdgeKey],
         union_find: &mut UnionFind,
         diagram: &mut Diagram,
-        cycles: &mut Vec<(Simplex, [usize; 2])>,
         columns: &mut Vec<Simplex>,
+        mut tree_edges: Option<&mut Vec<u64>>,
     ) {
-        for (&key, vertices) in keys.iter().zip(ends) {
-            let edge = edge_from_key(key);
-            let roots = (union_find.find(vertices[0]), union_find.find(vertices[1]));
-            if roots.0 != roots.1 {
-                emit_dim0_pair(edge, diagram);
-                union_find.link(roots.0, roots.1);
-            } else if self.max_dim > 0 {
-                if workers > 1 {
-                    cycles.push((edge, *vertices));
-                } else if !rows.pairs_edge(adjacency, vertices[0], vertices[1], edge.diameter) {
-                    columns.push(edge);
+        let mut rows = Rows::new(self.n);
+        let mut cycles = Vec::new();
+        let mut keep = Vec::new();
+        for group in sorted.chunk_by(EdgeKey::same_diameter) {
+            // Activate every tied edge before testing the first one.
+            EdgeKey::activate(group, &mut rows);
+            if let [key] = group {
+                let [u, v] = key.vertices();
+                // Both edges to a common neighbor precede this edge, so its
+                // endpoints already belong to the same component.
+                if rows.has_common_neighbor(u, v) {
+                    continue;
                 }
+                self.walk_edges(
+                    group,
+                    union_find,
+                    diagram,
+                    tree_edges.as_deref_mut(),
+                    |edge| columns.push(edge.simplex()),
+                );
+                continue;
             }
+            cycles.clear();
+            self.walk_edges(
+                group,
+                union_find,
+                diagram,
+                tree_edges.as_deref_mut(),
+                |key| cycles.push(key),
+            );
+            let workers = self.workers(Region::Prefilter, cycles.len());
+            self.filter_cycle_edges(&cycles, workers, &mut keep, columns, |_: &mut (), key| {
+                let [u, v] = key.vertices();
+                !rows.pairs_edge(self.dist, u, v, key.diameter())
+            });
         }
     }
 
-    pub(super) fn filter_row_cycles(
+    /// Classify cycles independently and append accepted columns in walk order.
+    fn filter_cycle_edges<S: Default>(
         &self,
-        adjacency: &crate::adjacency::Adjacency,
-        rows: &crate::adjacency::Rows,
+        cycles: &[EdgeKey],
         workers: usize,
-        cycles: &[(Simplex, [usize; 2])],
         keep: &mut Vec<u8>,
         columns: &mut Vec<Simplex>,
+        keep_edge: impl Fn(&mut S, EdgeKey) -> bool + Sync,
     ) {
         if cycles.is_empty() {
+            return;
+        }
+        if workers <= 1 {
+            let mut scratch = S::default();
+            columns.extend(
+                cycles
+                    .iter()
+                    .copied()
+                    .filter(|&key| keep_edge(&mut scratch, key))
+                    .map(EdgeKey::simplex),
+            );
             return;
         }
         keep.clear();
@@ -234,14 +326,9 @@ impl<'a, C: Coeffs + Sync, D: Distances + Sync> Engine<'a, C, D> {
         self.install(|| {
             keep.par_chunks_mut(chunk)
                 .zip(cycles.par_chunks(chunk))
-                .for_each(|(slots, part)| {
-                    for (slot, (edge, vertices)) in slots.iter_mut().zip(part) {
-                        *slot = u8::from(!rows.pairs_edge(
-                            adjacency,
-                            vertices[0],
-                            vertices[1],
-                            edge.diameter,
-                        ));
+                .for_each_init(S::default, |scratch, (slots, part)| {
+                    for (slot, &key) in slots.iter_mut().zip(part) {
+                        *slot = u8::from(keep_edge(scratch, key));
                     }
                 });
         });
@@ -249,113 +336,22 @@ impl<'a, C: Coeffs + Sync, D: Distances + Sync> Engine<'a, C, D> {
             cycles
                 .iter()
                 .zip(keep)
-                .filter_map(|((edge, _), keep)| (*keep != 0).then_some(*edge)),
+                .filter_map(|(&key, keep)| (*keep != 0).then_some(key))
+                .map(EdgeKey::simplex),
         );
     }
-
-    /// Drop the cycle edges that a zero-apparent cofacet already pairs. The
-    /// rest are the dim-1 columns, in the order the union-find walk found
-    /// them.
-    ///
-    /// Each edge is tested on its own against the frozen distances, so the
-    /// tests may run in any order. Workers take chunks of one shared result
-    /// slice. A worker writes only the slots of its own chunk, and the
-    /// compaction then reads the slice in walk order, so the columns are the
-    /// same at every worker count.
-    pub(super) fn dim0_columns(&self, cycles: Vec<(Simplex, [usize; 2])>) -> Vec<Simplex> {
-        if !self.params.use_apparent_pairs {
-            return cycles.into_iter().map(|(e, _)| e).collect();
-        }
-        let test =
-            |(e, uv): (Simplex, [usize; 2]), verts: &mut Vec<usize>, pairs: &mut PairScratch| {
-                verts.clear();
-                verts.extend(uv);
-                self.is_dim0_column(verts, e, pairs)
-            };
-        let budget = self.workers(Region::Prefilter, cycles.len());
-        if budget <= 1 {
-            let mut verts = Vec::new();
-            let mut pairs = PairScratch::default();
-            return cycles
-                .into_iter()
-                .filter(|&c| test(c, &mut verts, &mut pairs))
-                .map(|(e, _)| e)
-                .collect();
-        }
-        // One byte a slot, not `bool`: a worker writes its own slots, and a
-        // plain byte keeps the write a store with no read behind it.
-        let mut keep = vec![0u8; cycles.len()];
-        let chunk = (cycles.len() / (budget * 4)).clamp(64, 4096);
-        self.install(|| {
-            keep.par_chunks_mut(chunk)
-                .zip(cycles.par_chunks(chunk))
-                .for_each_init(
-                    || (Vec::new(), PairScratch::default()),
-                    |(verts, pairs), (slots, part)| {
-                        for (slot, &e) in slots.iter_mut().zip(part) {
-                            *slot = u8::from(test(e, verts, pairs));
-                        }
-                    },
-                );
-        });
-        cycles
-            .into_iter()
-            .zip(keep)
-            .filter_map(|((e, _), keep)| (keep != 0).then_some(e))
-            .collect()
-    }
-
-    /// True when edge `e` starts a column of dimension 1: no zero-apparent
-    /// cofacet pairs it already. `verts` holds the vertices of `e`, and
-    /// `pairs` is the caller's scratch.
-    pub(super) fn is_dim0_column(
-        &self,
-        verts: &[usize],
-        e: Simplex,
-        pairs: &mut PairScratch,
-    ) -> bool {
-        !self.params.use_apparent_pairs
-            || self
-                .zero_apparent(verts, e, 1, Pairing::Cofacet, pairs)
-                .is_none()
-    }
 }
 
-/// Sort key for one dim-0 edge: the diameter's bits above the complemented
-/// index. A dim-0 edge's diameter is finite and not negative, so its bits
-/// order as a `u64` exactly as `f64::total_cmp` orders the value, and the
-/// complement turns ascending index into descending. Sorting the keys then
-/// costs one `u128` comparison where the two-field comparator cost a
-/// normalized float compare and an integer compare.
-#[inline]
-pub(super) fn edge_key(e: Simplex) -> u128 {
-    debug_assert!(e.diameter.is_finite() && e.diameter.is_sign_positive());
-    ((e.diameter.to_bits() as u128) << 64) | (!e.index) as u128
-}
-
-/// The edge a key came from. Inverse of [`edge_key`].
-#[inline]
-pub(super) fn edge_from_key(key: u128) -> Simplex {
-    Simplex {
-        diameter: f64::from_bits((key >> 64) as u64),
-        index: !(key as u64),
+fn emit_dim0_pair(edge: EdgeKey, diagram: &mut Diagram, tree_edges: Option<&mut Vec<u64>>) {
+    if let Some(tree_edges) = tree_edges {
+        tree_edges.push(edge.index());
     }
-}
-
-fn row_block_end(sorted: &[u128], start: usize, block: usize) -> usize {
-    let mut end = (start + block).min(sorted.len());
-    while end < sorted.len() && sorted[end] >> 64 == sorted[end - 1] >> 64 {
-        end += 1;
-    }
-    end
-}
-
-fn emit_dim0_pair(edge: Simplex, diagram: &mut Diagram) {
-    if edge.diameter > 0.0 {
+    let death = edge.diameter();
+    if death > 0.0 {
         diagram.bars.push(Bar {
             dim: 0,
             birth: 0.0,
-            death: edge.diameter,
+            death,
         });
     }
 }

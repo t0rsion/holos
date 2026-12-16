@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import shutil
@@ -14,10 +13,11 @@ from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .environment import collect_environment
+from .evidence import sha256
 from .gardner_data import GardnerInput, prepare
 from .gardner_execute import run
 from .gardner_record import write_record
-from .record import collect_environment
 
 
 def main(arguments: Sequence[str] | None = None) -> int:
@@ -37,7 +37,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
         _require_files({"archive": archive})
         if not source.is_dir():
             raise RuntimeError(f"analysis source is not a directory: {source}")
-        with tempfile.TemporaryDirectory(prefix="holos-v09-gardner-") as name:
+        with tempfile.TemporaryDirectory(prefix="holos-gardner-") as name:
             temporary = Path(name)
             prepared = prepare(archive, source, temporary / "input")
             result = run(
@@ -61,7 +61,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
         )
         write_record(options.output.resolve(), environment, prepared.metadata, result)
     except (OSError, RuntimeError, subprocess.SubprocessError, ValueError) as error:
-        print(f"v09-gardner: {error}", file=sys.stderr)
+        print(f"Gardner study failed with {error}", file=sys.stderr)
         return 1
     print(f"wrote {options.output.resolve()}")
     return 0
@@ -148,19 +148,11 @@ def _archive_evidence(
         shutil.copy2(source, destination)
         manifest[name] = {
             "bytes": destination.stat().st_size,
-            "sha256": _sha256(destination),
+            "sha256": sha256(destination),
         }
     (output / "manifest.json").write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
-
-
-def _sha256(source: Path) -> str:
-    digest = hashlib.sha256()
-    with source.open("rb") as stream:
-        for block in iter(lambda: stream.read(1 << 20), b""):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 if __name__ == "__main__":

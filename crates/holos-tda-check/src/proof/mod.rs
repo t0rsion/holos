@@ -1,21 +1,11 @@
-//! Core proof model, wire format, and independent replay.
+//! Shared proof types.
 
 mod graph;
 mod model;
-mod verify;
-mod wire;
+mod reader;
 
-#[cfg(test)]
-mod tests;
+pub(crate) use graph::Graph;
+pub use graph::PersistentSourceEdge;
+pub use model::{ProofBar, ProofError, ProofLimits};
 
-pub use model::{
-    AtomProof, ProofBar, ProofBundle, ProofColumn, ProofEdge, ProofError, ProofLimits, ProofTerm,
-    SnapshotProof,
-};
-pub use verify::VerifiedProof;
-
-pub(crate) use graph::{
-    Block, Graph, SparseColumn, canonicalize_diagram, check_column, check_diagram, check_matrix,
-    checked_threshold, diagrams_equal, h0_diagram, program_blocks,
-};
-pub(crate) use wire::Reader;
+pub(crate) use reader::Reader;

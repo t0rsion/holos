@@ -8,9 +8,11 @@ use crate::cohomology::{
 use crate::field::{MODULUS_LIMIT, is_prime};
 use crate::{Error, Result, SparseDistanceMatrix};
 
-use super::harmonic::{canonical_phase, harmonic_potential, integral_divisibility};
+use super::harmonic::{
+    canonical_phase, harmonic_potential, integral_divisibility, validate_potential,
+};
 use super::lift::{
-    active_edges, centered_integral_lift, check_integral_lift, infer_field_multiplier, inverse_mod,
+    CheckedLift, centered_integral_lift, check_integral_lift, infer_field_multiplier, inverse_mod,
 };
 use super::model::{
     CircularClassTerm, CircularCoordinate, CircularCoordinateContinuation,
@@ -28,6 +30,25 @@ pub fn cocycle_from_ripser_terms(
     scale: f64,
     terms: &[(usize, usize, u32)],
 ) -> Result<Cocycle> {
+    let mut terms = oriented_ripser_terms(graph, modulus, scale, terms)?;
+    let p = u64::from(modulus);
+    let inverse = inverse_mod(u64::from(terms[0].coefficient), p);
+    for term in &mut terms {
+        term.coefficient = (u64::from(term.coefficient) * inverse % p) as u32;
+    }
+    Ok(Cocycle {
+        modulus,
+        scale,
+        terms,
+    })
+}
+
+pub(crate) fn oriented_ripser_terms(
+    graph: &SparseDistanceMatrix,
+    modulus: u32,
+    scale: f64,
+    terms: &[(usize, usize, u32)],
+) -> Result<Vec<CocycleTerm>> {
     if !is_prime(u64::from(modulus)) || u64::from(modulus) >= MODULUS_LIMIT {
         return Err(Error::InvalidInput(
             "circular cocycle modulus must be a supported prime".into(),
@@ -38,27 +59,21 @@ pub fn cocycle_from_ripser_terms(
             "circular cocycle scale must be finite and non-negative".into(),
         ));
     }
-    let modulus64 = u64::from(modulus);
     let mut coefficients = BTreeMap::<(usize, usize), u64>::new();
     for &(a, b, coefficient) in terms {
         add_ripser_term(graph, scale, modulus, &mut coefficients, a, b, coefficient)?;
     }
-    let Some(&first) = coefficients.values().next() else {
+    if coefficients.is_empty() {
         return Err(Error::InvalidInput("Ripser cocycle is zero".into()));
-    };
-    let inverse = inverse_mod(first, modulus64);
-    Ok(Cocycle {
-        modulus,
-        scale,
-        terms: coefficients
-            .into_iter()
-            .map(|((u, v), coefficient)| CocycleTerm {
-                u,
-                v,
-                coefficient: (coefficient * inverse % modulus64) as u32,
-            })
-            .collect(),
-    })
+    }
+    Ok(coefficients
+        .into_iter()
+        .map(|((u, v), coefficient)| CocycleTerm {
+            u,
+            v,
+            coefficient: coefficient as u32,
+        })
+        .collect())
 }
 
 fn add_ripser_term(
@@ -99,17 +114,8 @@ pub fn circular_coordinate(
     cocycle: &Cocycle,
     params: CircularCoordinateParams,
 ) -> Result<CircularCoordinate> {
-    validate_params(params)?;
-    validate_h1_cocycle(graph, cocycle)?;
-    circular_coordinate_from_checked_cocycle(graph, cocycle, params)
-}
-
-fn circular_coordinate_from_checked_cocycle(
-    graph: &SparseDistanceMatrix,
-    cocycle: &Cocycle,
-    params: CircularCoordinateParams,
-) -> Result<CircularCoordinate> {
-    automatic_coordinate(graph, cocycle, params).map_err(CircularCoordinateFailure::into_error)
+    circular_coordinate_with_failure_stage(graph, cocycle, params)
+        .map_err(CircularCoordinateFailure::into_error)
 }
 
 #[derive(Debug)]
@@ -140,12 +146,13 @@ pub(crate) fn circular_coordinate_with_failure_stage(
 ) -> std::result::Result<CircularCoordinate, CircularCoordinateFailure> {
     validate_params(params)?;
     validate_h1_cocycle(graph, cocycle)?;
-    automatic_coordinate(graph, cocycle, params)
+    automatic_coordinate(graph, cocycle, None, params)
 }
 
 fn automatic_coordinate(
     graph: &SparseDistanceMatrix,
     cocycle: &Cocycle,
+    space: Option<&CohomologySpace>,
     params: CircularCoordinateParams,
 ) -> std::result::Result<CircularCoordinate, CircularCoordinateFailure> {
     if cocycle.modulus == 2 {
@@ -155,8 +162,8 @@ fn automatic_coordinate(
         ).into());
     }
     let (field_multiplier, integral) =
-        centered_integral_lift(graph, cocycle).map_err(CircularCoordinateFailure::Lift)?;
-    build_coordinate(graph, cocycle, field_multiplier, integral, params)
+        centered_integral_lift(cocycle).map_err(CircularCoordinateFailure::Lift)?;
+    build_coordinate(graph, cocycle, field_multiplier, integral, space, params)
 }
 
 /// Compute a circular coordinate from one source-bound persistent H1 basis class.
@@ -185,8 +192,15 @@ pub fn circular_coordinate_with_integral_lift(
     validate_params(params)?;
     validate_h1_cocycle(graph, cocycle)?;
     let field_multiplier = infer_field_multiplier(cocycle, integral)?;
-    build_coordinate(graph, cocycle, field_multiplier, integral.to_vec(), params)
-        .map_err(CircularCoordinateFailure::into_error)
+    build_coordinate(
+        graph,
+        cocycle,
+        field_multiplier,
+        integral.to_vec(),
+        None,
+        params,
+    )
+    .map_err(CircularCoordinateFailure::into_error)
 }
 
 /// Compute the harmonic part of a selected source without constructing a
@@ -213,7 +227,7 @@ pub(crate) fn selected_coordinate(
                 .into());
             }
             let (multiplier, integral) =
-                centered_integral_lift(graph, cocycle).map_err(CircularCoordinateFailure::Lift)?;
+                centered_integral_lift(cocycle).map_err(CircularCoordinateFailure::Lift)?;
             (multiplier, integral)
         }
     };
@@ -222,6 +236,8 @@ pub(crate) fn selected_coordinate(
 
 /// Continue a coordinate through the exact common-subcomplex relation.
 ///
+/// The source cocycle must represent the declared class in the old graph,
+/// including its exact coefficients. The old lift and phase are unused.
 /// The function computes a new coordinate only for a unique nonzero target.
 pub fn continue_circular_coordinate(
     old_graph: &SparseDistanceMatrix,
@@ -229,7 +245,34 @@ pub fn continue_circular_coordinate(
     new_graph: &SparseDistanceMatrix,
     params: CircularCoordinateParams,
 ) -> Result<CircularCoordinateContinuation> {
+    continue_with_space(old_graph, old_coordinate, new_graph, params).map(|(_, result)| result)
+}
+
+pub(crate) fn continue_with_space(
+    old_graph: &SparseDistanceMatrix,
+    old_coordinate: &CircularCoordinate,
+    new_graph: &SparseDistanceMatrix,
+    params: CircularCoordinateParams,
+) -> Result<(CohomologySpace, CircularCoordinateContinuation)> {
     validate_params(params)?;
+    let (new, topology) =
+        continuation_topology(old_graph, old_coordinate, new_graph, params.cohomology)?;
+    let coordinate = coordinate_from_continuation(new_graph, &new, &topology, params)?;
+    Ok((
+        new,
+        CircularCoordinateContinuation {
+            topology,
+            coordinate,
+        },
+    ))
+}
+
+pub(crate) fn continuation_topology(
+    old_graph: &SparseDistanceMatrix,
+    old_coordinate: &CircularCoordinate,
+    new_graph: &SparseDistanceMatrix,
+    limits: crate::CohomologyLimits,
+) -> Result<(CohomologySpace, CohomologyContinuation)> {
     if old_graph.len() != new_graph.len() {
         return Err(Error::InvalidInput(
             "circular continuation requires one labeled vertex set".into(),
@@ -240,32 +283,41 @@ pub fn continue_circular_coordinate(
         1,
         old_coordinate.scale,
         old_coordinate.modulus,
-        params.cohomology,
+        limits,
     )?;
-    if old.id() != old_coordinate.space {
-        return Err(Error::InvalidInput(
-            "circular coordinate belongs to a different old graph".into(),
-        ));
-    }
+    let selected = checked_class(&old, old_coordinate)?;
     let new = cohomology_space(
         new_graph,
         1,
         old_coordinate.scale,
         old_coordinate.modulus,
-        params.cohomology,
+        limits,
     )?;
-    let relation = cohomology_relation(old_graph, &old, new_graph, &new, params.cohomology)?;
-    let selected = old_coordinate
+    let relation = cohomology_relation(old_graph, &old, new_graph, &new, limits)?;
+    let topology = cohomology_continuation(&old, &new, &relation, &selected)?;
+    Ok((new, topology))
+}
+
+pub(crate) fn checked_class(
+    space: &CohomologySpace,
+    coordinate: &CircularCoordinate,
+) -> Result<Vec<(usize, u32)>> {
+    if space.id() != coordinate.space {
+        return Err(Error::InvalidInput(
+            "circular coordinate is bound to a different active graph".into(),
+        ));
+    }
+    let selected = source_class(space, &coordinate.source)?;
+    let declared = coordinate
         .class
         .iter()
-        .map(|term| (term.basis_index, term.coefficient))
-        .collect::<Vec<_>>();
-    let topology = cohomology_continuation(&old, &new, &relation, &selected)?;
-    let coordinate = coordinate_from_continuation(new_graph, &new, &topology, params)?;
-    Ok(CircularCoordinateContinuation {
-        topology,
-        coordinate,
-    })
+        .map(|term| (term.basis_index, term.coefficient));
+    if declared.ne(selected.iter().copied()) {
+        return Err(Error::InvalidInput(
+            "circular source does not represent the declared class".into(),
+        ));
+    }
+    Ok(selected)
 }
 
 fn coordinate_from_continuation(
@@ -277,12 +329,7 @@ fn coordinate_from_continuation(
     if topology.kind != CohomologyContinuationKind::Unique {
         return Ok(None);
     }
-    let positions = new
-        .basis()
-        .iter()
-        .enumerate()
-        .map(|(position, class)| (class.id, position))
-        .collect::<BTreeMap<_, _>>();
+    let positions = crate::cohomology::basis_positions(new);
     let target = topology
         .new
         .iter()
@@ -301,36 +348,49 @@ fn coordinate_from_continuation(
             })
             .collect(),
     };
-    Ok(Some(circular_coordinate_from_checked_cocycle(
-        new_graph, &cocycle, params,
-    )?))
+    automatic_coordinate(new_graph, &cocycle, Some(new), params)
+        .map(Some)
+        .map_err(CircularCoordinateFailure::into_error)
 }
 
-pub(super) fn build_coordinate(
-    graph: &SparseDistanceMatrix,
-    cocycle: &Cocycle,
-    field_multiplier: u32,
-    integral: Vec<IntegralCocycleTerm>,
-    params: CircularCoordinateParams,
-) -> std::result::Result<CircularCoordinate, CircularCoordinateFailure> {
-    check_integral_lift(graph, cocycle, field_multiplier, &integral)?;
-    let space = cohomology_space(graph, 1, cocycle.scale, cocycle.modulus, params.cohomology)?;
-    let source_terms = cocycle
-        .terms
+fn source_class(space: &CohomologySpace, source: &[CocycleTerm]) -> Result<Vec<(usize, u32)>> {
+    let terms = source
         .iter()
         .map(|term| CochainTerm {
             simplex: vec![term.u, term.v],
             coefficient: term.coefficient,
         })
         .collect::<Vec<_>>();
-    let class = space.coordinates_of_cocycle(&source_terms)?;
+    let class = space.coordinates_of_cocycle(&terms)?;
     if class.is_empty() {
         return Err(Error::InvalidInput(
             "circular coordinate needs a nonzero cohomology class".into(),
-        )
-        .into());
+        ));
     }
-    let selected = solve_selected_coordinate(graph, cocycle, field_multiplier, integral, params)?;
+    Ok(class)
+}
+
+fn build_coordinate(
+    graph: &SparseDistanceMatrix,
+    cocycle: &Cocycle,
+    field_multiplier: u32,
+    integral: Vec<IntegralCocycleTerm>,
+    space: Option<&CohomologySpace>,
+    params: CircularCoordinateParams,
+) -> std::result::Result<CircularCoordinate, CircularCoordinateFailure> {
+    let checked = check_integral_lift(graph, cocycle, field_multiplier, &integral)?;
+    let computed_space;
+    let space = match space {
+        Some(space) => space,
+        None => {
+            computed_space =
+                cohomology_space(graph, 1, cocycle.scale, cocycle.modulus, params.cohomology)?;
+            &computed_space
+        }
+    };
+    let class = source_class(space, &cocycle.terms)?;
+    let selected =
+        solve_selected_coordinate(graph, cocycle, field_multiplier, integral, checked, params)?;
     Ok(CircularCoordinate {
         space: space.id(),
         modulus: cocycle.modulus,
@@ -363,8 +423,8 @@ pub(crate) fn build_selected_coordinate(
     integral: Vec<IntegralCocycleTerm>,
     params: CircularCoordinateParams,
 ) -> std::result::Result<SelectedCircularCoordinate, CircularCoordinateFailure> {
-    check_integral_lift(graph, cocycle, field_multiplier, &integral)?;
-    solve_selected_coordinate(graph, cocycle, field_multiplier, integral, params)
+    let checked = check_integral_lift(graph, cocycle, field_multiplier, &integral)?;
+    solve_selected_coordinate(graph, cocycle, field_multiplier, integral, checked, params)
 }
 
 fn solve_selected_coordinate(
@@ -372,18 +432,16 @@ fn solve_selected_coordinate(
     cocycle: &Cocycle,
     field_multiplier: u32,
     integral: Vec<IntegralCocycleTerm>,
+    checked: CheckedLift,
     params: CircularCoordinateParams,
 ) -> std::result::Result<SelectedCircularCoordinate, CircularCoordinateFailure> {
-    let active = active_edges(graph, cocycle.scale);
-    let integral_map = integral
-        .iter()
-        .map(|term| ((term.u, term.v), term.coefficient))
-        .collect::<BTreeMap<_, _>>();
-    let divisibility = integral_divisibility(graph.len(), &active, &integral_map)?;
+    let (divisibility, roots) =
+        integral_divisibility(graph, cocycle.scale, &checked.active, &checked.coefficients)?;
     let solve = harmonic_potential(
         graph.len(),
-        &active,
-        &integral_map,
+        &checked.active,
+        &checked.coefficients,
+        &roots,
         params.tolerance,
         params.max_iterations,
     )
@@ -409,12 +467,58 @@ fn solve_selected_coordinate(
     })
 }
 
-pub(crate) fn validate_params(params: CircularCoordinateParams) -> Result<()> {
-    if !params.tolerance.is_finite() || params.tolerance <= 0.0 {
+pub(crate) fn checked_harmonic_edges(
+    graph: &SparseDistanceMatrix,
+    coordinate: &CircularCoordinate,
+) -> Result<Vec<(usize, usize)>> {
+    validate_tolerance(coordinate.tolerance)?;
+    if coordinate.potential.len() != graph.len() {
+        return Err(Error::InvalidInput(
+            "circular coordinate needs one potential value per vertex".into(),
+        ));
+    }
+    let checked = check_integral_lift(
+        graph,
+        &Cocycle {
+            modulus: coordinate.modulus,
+            scale: coordinate.scale,
+            terms: coordinate.source.clone(),
+        },
+        coordinate.field_multiplier,
+        &coordinate.integral,
+    )?;
+    let (divisibility, roots) = integral_divisibility(
+        graph,
+        coordinate.scale,
+        &checked.active,
+        &checked.coefficients,
+    )?;
+    if coordinate.divisibility != divisibility {
+        return Err(Error::InvalidInput(
+            "circular divisibility differs from the integral class".into(),
+        ));
+    }
+    validate_potential(
+        &checked.active,
+        &checked.coefficients,
+        &roots,
+        &coordinate.potential,
+        coordinate.tolerance,
+    )?;
+    Ok(checked.active)
+}
+
+fn validate_tolerance(tolerance: f64) -> Result<()> {
+    if !tolerance.is_finite() || tolerance <= 0.0 {
         return Err(Error::InvalidInput(
             "circular residual tolerance must be finite and positive".into(),
         ));
     }
+    Ok(())
+}
+
+pub(crate) fn validate_params(params: CircularCoordinateParams) -> Result<()> {
+    validate_tolerance(params.tolerance)?;
     if params.max_iterations == 0 {
         return Err(Error::InvalidInput(
             "circular maximum iteration count must be positive".into(),

@@ -170,15 +170,6 @@ fn reduce_widened_triplets(
     Ok((points, diagram, None))
 }
 
-fn distance_matrix(values: Parsed) -> Result<DistanceMatrix, String> {
-    match values {
-        Parsed::Points(points) => DistanceMatrix::from_points(&points),
-        Parsed::Condensed(data) => DistanceMatrix::from_condensed(data),
-        Parsed::Triplets(..) => unreachable!("triplets take their own arms"),
-    }
-    .map_err(|error| error.to_string())
-}
-
 fn reduce_dense_input(
     values: Parsed,
     engine: Engine,
@@ -186,7 +177,7 @@ fn reduce_dense_input(
     params: &RipsParams,
     phases: &mut Vec<(&'static str, f64)>,
 ) -> Result<(usize, Diagram, Option<usize>), String> {
-    let distances = timed(phases, "distance", || distance_matrix(values))?;
+    let distances = timed(phases, "distance", || input::distance_matrix(values))?;
     if distances.len() < 2 {
         return Err(format!(
             "{}: need at least two points",
@@ -213,7 +204,9 @@ fn reduce_thresholded(
     phases: &mut Vec<(&'static str, f64)>,
 ) -> Result<(usize, Diagram, Option<usize>), String> {
     let sparse = timed(phases, "graph", || {
-        input::threshold_to_sparse(distances, args.threshold)
+        distances
+            .to_sparse_at(args.threshold)
+            .map_err(|error| error.to_string())
     })?;
     let edges = sparse.num_edges();
     let diagram = timed(phases, "reduce", || {

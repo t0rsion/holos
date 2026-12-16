@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
-use crate::program::{ReplayGroup, ReplayPair, replay_h1};
-use crate::proof::{Graph, ProofBar, ProofEdge};
-use crate::{ProgramProofLimits, ProofError, ProofLimits};
+use crate::proof::Graph;
+use crate::replay::{ReplayGroup, ReplayPair, replay_h1};
+use crate::{ProofBar, ProofError, ProofLimits};
 
 use super::model::{
     DecodedPersistentClass, PersistenceCycleTerm, PersistentCocycleTerm, PersistentCriticalPair,
@@ -27,31 +27,39 @@ fn verify_decoded(
     claim: DecodedPersistentClass,
     limits: ProofLimits,
 ) -> Result<VerifiedPersistentClass, ProofError> {
-    let graph = source_graph(&claim)?;
-    let groups = replay_groups(&graph, &claim, limits)?;
-    let group = checked_group(&groups, &claim)?;
-    checked_pair(group, &graph, &claim)?;
-    check_witnesses(&graph, &claim)?;
-    Ok(claim.into_verified())
-}
-
-fn replay_groups(
-    graph: &Graph,
-    claim: &DecodedPersistentClass,
-    limits: ProofLimits,
-) -> Result<Vec<ReplayGroup>, ProofError> {
-    Ok(replay_h1(graph, claim.threshold, claim.modulus, replay_limits(limits))?.groups)
+    let groups = replay_h1(&claim.source, claim.threshold, claim.modulus, limits.into())?.groups;
+    let (space_index, group) = checked_group(&groups, &claim)?;
+    let pair = find_pair(group, claim.pair)?;
+    check_selected_pair(&claim.source, &claim, pair)?;
+    check_witnesses(&claim.source, &claim)?;
+    Ok(claim.into_verified(space_index, group.basis.len()))
 }
 
 fn checked_group<'a>(
     groups: &'a [ReplayGroup],
     claim: &DecodedPersistentClass,
-) -> Result<&'a ReplayGroup, ProofError> {
-    let group = find_group(groups, claim.interval, claim.group_id)?;
+) -> Result<(usize, &'a ReplayGroup), ProofError> {
+    let mut matches = groups
+        .iter()
+        .enumerate()
+        .filter(|(_, group)| same_bar(group.interval, claim.interval));
+    let (space_index, group) = matches
+        .next()
+        .ok_or_else(|| ProofError::new("persistent-class interval is absent from replay"))?;
+    if matches.next().is_some() {
+        return Err(ProofError::new(
+            "persistent-class replay returned duplicate interval groups",
+        ));
+    }
+    if group.id != claim.group_id {
+        return Err(ProofError::new(
+            "persistent-class group identifier differs from replay",
+        ));
+    }
     check_group_header(group, claim)?;
     check_basis_index(group, claim.basis_index)?;
     check_selected_class(group, claim)?;
-    Ok(group)
+    Ok((space_index, group))
 }
 
 fn check_basis_index(group: &ReplayGroup, basis_index: usize) -> Result<(), ProofError> {
@@ -63,80 +71,11 @@ fn check_basis_index(group: &ReplayGroup, basis_index: usize) -> Result<(), Proo
     Ok(())
 }
 
-fn checked_pair<'a>(
-    group: &'a ReplayGroup,
-    graph: &Graph,
-    claim: &DecodedPersistentClass,
-) -> Result<&'a ReplayPair, ProofError> {
-    let pair = find_pair(group, claim.pair)?;
-    check_selected_pair(graph, claim, pair)?;
-    Ok(pair)
-}
-
 fn check_witnesses(graph: &Graph, claim: &DecodedPersistentClass) -> Result<(), ProofError> {
     check_cocycle_support(graph, claim)?;
-    let cycle = check_cycle(graph, claim)?;
-    check_pairing(&claim.cocycle, &cycle, claim.modulus)?;
-    check_bounding_chain(graph, claim, &cycle)?;
-    Ok(())
-}
-
-fn replay_limits(limits: ProofLimits) -> ProgramProofLimits {
-    ProgramProofLimits {
-        max_bytes: limits.max_bytes,
-        max_vertices: limits.max_vertices,
-        max_atoms: limits.max_bars,
-        max_atom_vertices: limits.max_vertices,
-        max_atom_edges: limits.max_edges,
-        max_bars: limits.max_bars,
-        max_atlas_bytes: limits.max_bytes,
-        max_nested_atlas_bytes: limits.max_bytes,
-        max_spaces: limits.max_bars,
-        max_basis: limits.max_bars,
-        max_critical_pairs: limits.max_bars,
-        max_cocycle_terms: limits.max_terms,
-        max_certificate_bytes: limits.max_bytes,
-        max_edges: limits.max_edges,
-        max_triangles: limits.max_triangles,
-        max_terms: limits.max_terms,
-    }
-}
-
-fn source_graph(claim: &DecodedPersistentClass) -> Result<Graph, ProofError> {
-    let edges = claim
-        .source
-        .iter()
-        .map(|edge| ProofEdge {
-            u: edge.u,
-            v: edge.v,
-            value: edge.value,
-        })
-        .collect::<Vec<_>>();
-    Graph::new(claim.vertex_count, &edges)
-}
-
-fn find_group(
-    groups: &[ReplayGroup],
-    interval: ProofBar,
-    id: [u8; 32],
-) -> Result<&ReplayGroup, ProofError> {
-    let mut matches = groups
-        .iter()
-        .filter(|group| same_bar(group.interval, interval));
-    let group = matches
-        .next()
-        .ok_or_else(|| ProofError::new("persistent-class interval is absent from replay"))?;
-    if matches.next().is_some() {
-        return Err(ProofError::new(
-            "persistent-class replay returned duplicate interval groups",
-        ));
-    }
-    if group.id != id {
-        return Err(ProofError::new(
-            "persistent-class group identifier differs from replay",
-        ));
-    }
-    Ok(group)
+    check_cycle(graph, claim)?;
+    check_pairing(&claim.cocycle, &claim.cycle, claim.modulus)?;
+    check_bounding_chain(graph, claim)
 }
 
 fn check_group_header(
@@ -274,7 +213,8 @@ fn check_cocycle_support(graph: &Graph, claim: &DecodedPersistentClass) -> Resul
         ));
     }
     for term in &claim.cocycle {
-        if !graph.get(term.u, term.v).is_finite() || graph.get(term.u, term.v) > claim.scale {
+        let value = graph.get(term.u, term.v);
+        if !value.is_finite() || value > claim.scale {
             return Err(ProofError::new(
                 "persistent-class cocycle uses an inactive edge",
             ));
@@ -283,10 +223,7 @@ fn check_cocycle_support(graph: &Graph, claim: &DecodedPersistentClass) -> Resul
     Ok(())
 }
 
-fn check_cycle(
-    graph: &Graph,
-    claim: &DecodedPersistentClass,
-) -> Result<BTreeMap<(usize, usize), u64>, ProofError> {
+fn check_cycle(graph: &Graph, claim: &DecodedPersistentClass) -> Result<(), ProofError> {
     if claim.cycle.is_empty() {
         return Err(ProofError::new("persistent-class birth cycle has no terms"));
     }
@@ -299,9 +236,8 @@ fn check_cycle(
             "persistent-class birth cycle omits its critical birth edge",
         ));
     }
-    let coefficients = cycle_coefficients(&claim.cycle);
     let mut boundary = vec![0u64; graph.vertex_count];
-    for (&(u, v), &coefficient) in &coefficients {
+    for ((u, v), coefficient) in cycle_coefficients(&claim.cycle) {
         let value = graph.get(u, v);
         if !value.is_finite() || value > claim.interval.birth {
             return Err(ProofError::new(
@@ -316,20 +252,18 @@ fn check_cycle(
             "persistent-class birth cycle is not closed",
         ));
     }
-    Ok(coefficients)
+    Ok(())
 }
 
 fn check_pairing(
     cocycle: &[PersistentCocycleTerm],
-    cycle: &BTreeMap<(usize, usize), u64>,
+    cycle: &[PersistenceCycleTerm],
     modulus: u32,
 ) -> Result<(), ProofError> {
-    let coefficients = cocycle
-        .iter()
-        .map(|term| ((term.u, term.v), u64::from(term.coefficient)))
-        .collect::<BTreeMap<_, _>>();
-    let pairing = cycle.iter().fold(0u64, |sum, (&edge, &coefficient)| {
-        (sum + coefficients.get(&edge).copied().unwrap_or(0) * coefficient) % u64::from(modulus)
+    let pairing = evaluate_cycle(cycle, u64::from(modulus), |edge| {
+        cocycle
+            .binary_search_by_key(&edge, |term| (term.u, term.v))
+            .map_or(0, |i| u64::from(cocycle[i].coefficient))
     });
     if pairing != 1 {
         return Err(ProofError::new(
@@ -339,11 +273,17 @@ fn check_pairing(
     Ok(())
 }
 
-fn check_bounding_chain(
-    graph: &Graph,
-    claim: &DecodedPersistentClass,
-    cycle: &BTreeMap<(usize, usize), u64>,
-) -> Result<(), ProofError> {
+pub(super) fn evaluate_cycle(
+    cycle: &[PersistenceCycleTerm],
+    modulus: u64,
+    value: impl Fn((usize, usize)) -> u64,
+) -> u64 {
+    cycle_coefficients(cycle).fold(0, |sum, (edge, coefficient)| {
+        (sum + value(edge) * coefficient) % modulus
+    })
+}
+
+fn check_bounding_chain(graph: &Graph, claim: &DecodedPersistentClass) -> Result<(), ProofError> {
     let Some(death) = claim.pair.death else {
         if !claim.bounding_chain.is_empty() {
             return Err(ProofError::new(
@@ -387,7 +327,7 @@ fn check_bounding_chain(
         );
         add_edge_coefficient(&mut boundary, (u, v), u64::from(term.coefficient), modulus);
     }
-    if boundary != *cycle {
+    if !boundary.into_iter().eq(cycle_coefficients(&claim.cycle)) {
         return Err(ProofError::new(
             "persistent-class bounding-chain boundary differs from its cycle",
         ));
@@ -402,14 +342,16 @@ fn triangle_value(graph: &Graph, [u, v, w]: [usize; 3]) -> Option<f64> {
     (uv.is_finite() && uw.is_finite() && vw.is_finite()).then(|| uv.max(uw).max(vw))
 }
 
-fn cycle_coefficients(terms: &[PersistenceCycleTerm]) -> BTreeMap<(usize, usize), u64> {
+// The decoder requires strictly increasing endpoints for both chains.
+fn cycle_coefficients(
+    terms: &[PersistenceCycleTerm],
+) -> impl Iterator<Item = ((usize, usize), u64)> + '_ {
     terms
         .iter()
         .map(|term| ((term.u, term.v), u64::from(term.coefficient)))
-        .collect()
 }
 
-fn add_edge_coefficient(
+pub(super) fn add_edge_coefficient(
     coefficients: &mut BTreeMap<(usize, usize), u64>,
     edge: (usize, usize),
     coefficient: u64,

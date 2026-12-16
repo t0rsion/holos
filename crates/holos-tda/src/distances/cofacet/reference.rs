@@ -7,9 +7,8 @@ use super::Cofacet;
 use super::sparse::advance_cofacet_index;
 use crate::distances::SparseDistanceMatrix;
 
-/// The sparse cofacet algorithm from 0.5.0, retained as a test reference.
-/// It builds the complete candidate set before it emits callbacks.
 impl SparseDistanceMatrix {
+    /// Collect the complete candidate set before emitting cofacets.
     pub(crate) fn for_each_cofacet_reference<T>(
         &self,
         bt: &BinomialTable,
@@ -28,10 +27,8 @@ impl SparseDistanceMatrix {
             .iter()
             .min_by_key(|&&v| self.degree(v))
             .expect("cofacet enumeration needs a non-empty simplex");
-        let (start, end) = self.span(pivot);
         let mut candidates: Vec<(usize, f64)> = Vec::new();
-        'w: for &w in &self.indices[start..end] {
-            let w = w as usize;
+        'w: for (w, _) in self.neighbors(pivot) {
             if verts.binary_search(&w).is_ok() {
                 continue;
             }

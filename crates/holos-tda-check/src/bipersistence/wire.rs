@@ -1,119 +1,76 @@
-use sha2::{Digest, Sha256};
-
 use super::claims::*;
-use crate::{MODULUS_LIMIT, ProofError, Reader, is_prime};
+use crate::{MODULUS_LIMIT, PersistentSourceEdge, ProofError, ProofLimits, Reader, is_prime};
 
 pub(super) const MAGIC: &[u8; 8] = b"HOLOSBP\0";
 const VERSION: u16 = 2;
-const F64_BITS_CODEC: u8 = 1;
-
-struct ClaimHeader {
-    vertex_count: usize,
-    edges: Vec<WeightedEdge>,
-    threshold_bits: u64,
-    modulus: u32,
-    scale_bits: Vec<u64>,
-    minimum_degrees: Vec<usize>,
-}
-
-struct ClaimSections {
-    nodes: Vec<NodeClaim>,
-    cover_maps: Vec<MapClaim>,
-    rectangles: Vec<RectangleClaim>,
-    rank_regions: Vec<RankRegionClaim>,
-    class_atlases: Vec<AtlasClaim>,
-    circular_families: Vec<CircularFamilyClaim>,
-}
 
 pub(super) fn decode_claim(
     bytes: &[u8],
     limits: BipersistenceProofLimits,
 ) -> Result<Claim, ProofError> {
-    verify_digest(bytes, limits.proof.max_bytes)?;
-    let payload = &bytes[..bytes.len() - 32];
-    let mut reader = Reader::new(payload);
-    let header = decode_header(&mut reader, limits)?;
-    let sections = decode_sections(&mut reader, limits)?;
-    if reader.remaining() != 0 {
-        return Err(ProofError::new(
-            "bipersistence artifact has trailing payload bytes",
-        ));
-    }
-    Ok(Claim {
-        vertex_count: header.vertex_count,
-        edges: header.edges,
-        threshold_bits: header.threshold_bits,
-        modulus: header.modulus,
-        scale_bits: header.scale_bits,
-        minimum_degrees: header.minimum_degrees,
-        nodes: sections.nodes,
-        cover_maps: sections.cover_maps,
-        rectangles: sections.rectangles,
-        rank_regions: sections.rank_regions,
-        class_atlases: sections.class_atlases,
-        circular_families: sections.circular_families,
-    })
+    let (mut reader, _) = Reader::from_envelope(
+        bytes,
+        limits.proof.max_bytes,
+        b"holos-bipersistence-v2",
+        "bipersistence artifact is truncated or exceeds its byte limit",
+        "bipersistence artifact digest differs from its content",
+    )?;
+    reader.require_header(MAGIC, VERSION, "unsupported bipersistence artifact")?;
+    let claim = decode_payload(&mut reader, limits)?;
+    reader.finish("bipersistence artifact has trailing payload bytes")?;
+    Ok(claim)
 }
 
-fn decode_header(
+fn decode_payload(
     reader: &mut Reader<'_>,
     limits: BipersistenceProofLimits,
-) -> Result<ClaimHeader, ProofError> {
-    decode_prefix(reader)?;
-    let vertex_count =
-        reader.bounded_usize("bipersistence vertex count", limits.proof.max_vertices)?;
-    let edges = decode_edges(reader, vertex_count, limits.proof.max_edges)?;
-    let threshold_bits = reader.u64()?;
-    validate_threshold(threshold_bits)?;
+) -> Result<Claim, ProofError> {
+    let (vertex_count, edges, threshold_bits) = decode_source(reader, limits.proof)?;
     let modulus = decode_modulus(reader)?;
-    let scale_bits = decode_u64s(reader, "bipersistence scale count", limits.max_scales)?;
-    let minimum_degrees = decode_usizes(
-        reader,
-        "bipersistence density-level count",
-        limits.max_density_levels,
-    )?;
-    Ok(ClaimHeader {
+    let (scale_bits, minimum_degrees) = decode_axes(reader, limits)?;
+    Ok(Claim {
         vertex_count,
         edges,
         threshold_bits,
         modulus,
         scale_bits,
         minimum_degrees,
+        nodes: decode_nodes(reader, limits.proof.max_nodes)?,
+        cover_maps: decode_maps(reader, limits)?,
+        rectangles: decode_rectangles(reader, limits.max_rectangles)?,
+        rank_regions: decode_rank_regions(reader, limits)?,
+        class_atlases: decode_atlases(reader, limits)?,
+        circular_families: decode_circular_families(reader, limits)?,
     })
 }
 
-fn decode_prefix(reader: &mut Reader<'_>) -> Result<(), ProofError> {
-    if reader.take(8)? != MAGIC || reader.u16()? != VERSION || reader.u8()? != F64_BITS_CODEC {
-        return Err(ProofError::new("unsupported bipersistence artifact"));
-    }
-    Ok(())
-}
-
-fn decode_edges(
+fn decode_source(
     reader: &mut Reader<'_>,
-    vertex_count: usize,
-    maximum: usize,
-) -> Result<Vec<WeightedEdge>, ProofError> {
-    let count = reader.bounded_usize("bipersistence source edge count", maximum)?;
+    limits: ProofLimits,
+) -> Result<(usize, Vec<PersistentSourceEdge>, u64), ProofError> {
+    let vertex_count = reader.bounded_usize("bipersistence vertex count", limits.max_vertices)?;
+    let count = reader.bounded_usize("bipersistence source edge count", limits.max_edges)?;
     let edges = (0..count)
         .map(|_| {
-            Ok(WeightedEdge {
+            Ok(PersistentSourceEdge {
                 u: reader.usize()?,
                 v: reader.usize()?,
-                value_bits: reader.u64()?,
+                value: f64::from_bits(reader.u64()?),
             })
         })
         .collect::<Result<Vec<_>, ProofError>>()?;
     validate_edges(vertex_count, &edges)?;
-    Ok(edges)
+    let threshold_bits = decode_threshold(reader)?;
+    Ok((vertex_count, edges, threshold_bits))
 }
 
-fn validate_threshold(threshold_bits: u64) -> Result<(), ProofError> {
+fn decode_threshold(reader: &mut Reader<'_>) -> Result<u64, ProofError> {
+    let threshold_bits = reader.u64()?;
     let threshold = f64::from_bits(threshold_bits);
     if !threshold.is_finite() || threshold < 0.0 || threshold == 0.0 && threshold_bits != 0 {
         return Err(ProofError::new("bipersistence threshold is not canonical"));
     }
-    Ok(())
+    Ok(threshold_bits)
 }
 
 fn decode_modulus(reader: &mut Reader<'_>) -> Result<u32, ProofError> {
@@ -126,48 +83,13 @@ fn decode_modulus(reader: &mut Reader<'_>) -> Result<u32, ProofError> {
     Ok(modulus)
 }
 
-fn decode_sections(
-    reader: &mut Reader<'_>,
-    limits: BipersistenceProofLimits,
-) -> Result<ClaimSections, ProofError> {
-    Ok(ClaimSections {
-        nodes: decode_nodes(reader, limits.proof.max_nodes)?,
-        cover_maps: decode_maps(reader, limits)?,
-        rectangles: decode_rectangles(reader, limits.max_rectangles)?,
-        rank_regions: decode_rank_regions(reader, limits)?,
-        class_atlases: decode_atlases(reader, limits)?,
-        circular_families: decode_circular_families(reader, limits)?,
-    })
-}
-
-fn verify_digest(bytes: &[u8], maximum: usize) -> Result<(), ProofError> {
-    if bytes.len() < 32 || bytes.len() > maximum {
-        return Err(ProofError::new(
-            "bipersistence artifact is truncated or exceeds its byte limit",
-        ));
-    }
-    let split = bytes.len() - 32;
-    let mut hash = Sha256::new();
-    hash.update(b"holos-bipersistence-v2");
-    hash.update(&bytes[..split]);
-    let expected: [u8; 32] = hash.finalize().into();
-    if bytes[split..] != expected {
-        return Err(ProofError::new(
-            "bipersistence artifact digest differs from its content",
-        ));
-    }
-    Ok(())
-}
-
-fn validate_edges(vertex_count: usize, edges: &[WeightedEdge]) -> Result<(), ProofError> {
+fn validate_edges(vertex_count: usize, edges: &[PersistentSourceEdge]) -> Result<(), ProofError> {
     let mut previous = None;
     for edge in edges {
-        let value = f64::from_bits(edge.value_bits);
         if edge.u >= edge.v
             || edge.v >= vertex_count
-            || !value.is_finite()
-            || value < 0.0
-            || value == 0.0 && edge.value_bits != 0
+            || !edge.value.is_finite()
+            || edge.value.is_sign_negative()
             || previous.is_some_and(|key| key >= (edge.u, edge.v))
         {
             return Err(ProofError::new(
@@ -498,20 +420,20 @@ fn decode_kind(value: u8) -> Result<ExtensionKind, ProofError> {
     }
 }
 
-fn decode_u64s(
+fn decode_axes(
     reader: &mut Reader<'_>,
-    label: &str,
-    maximum: usize,
-) -> Result<Vec<u64>, ProofError> {
-    let count = reader.bounded_usize(label, maximum)?;
-    (0..count).map(|_| reader.u64()).collect()
-}
-
-fn decode_usizes(
-    reader: &mut Reader<'_>,
-    label: &str,
-    maximum: usize,
-) -> Result<Vec<usize>, ProofError> {
-    let count = reader.bounded_usize(label, maximum)?;
-    (0..count).map(|_| reader.usize()).collect()
+    limits: BipersistenceProofLimits,
+) -> Result<(Vec<u64>, Vec<usize>), ProofError> {
+    let scales = reader.bounded_usize("bipersistence scale count", limits.max_scales)?;
+    let scale_bits = (0..scales)
+        .map(|_| reader.u64())
+        .collect::<Result<_, _>>()?;
+    let levels = reader.bounded_usize(
+        "bipersistence density-level count",
+        limits.max_density_levels,
+    )?;
+    let minimum_degrees = (0..levels)
+        .map(|_| reader.usize())
+        .collect::<Result<_, _>>()?;
+    Ok((scale_bits, minimum_degrees))
 }

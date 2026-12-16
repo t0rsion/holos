@@ -1,3 +1,38 @@
+use super::{SparseDistanceMatrix, validate_graph_params};
+use crate::Result;
+
+/// Finite edges in lower-triangle order. Prefix trials also need the
+/// distance of a third edge to check that a triangle appears in time.
+pub(crate) trait LowerTriangle {
+    fn len(&self) -> usize;
+    fn get(&self, i: usize, j: usize) -> f64;
+    fn edges_at(&self, threshold: f64) -> impl Iterator<Item = (usize, usize, f64)> + '_;
+
+    fn count_edges_at(&self, threshold: f64) -> usize {
+        self.edges_at(threshold).count()
+    }
+
+    fn graph_at(&self, threshold: f64) -> Result<SparseDistanceMatrix> {
+        validate_graph_params(self.len(), threshold)?;
+        SparseDistanceMatrix::from_sorted_lower_edges(self.len(), || self.edges_at(threshold))
+    }
+}
+
+impl LowerTriangle for DistanceMatrix {
+    fn len(&self) -> usize {
+        self.n
+    }
+
+    fn get(&self, i: usize, j: usize) -> f64 {
+        self.get(i, j)
+    }
+
+    fn edges_at(&self, threshold: f64) -> impl Iterator<Item = (usize, usize, f64)> + '_ {
+        self.lower_edges()
+            .filter(move |&(_, _, distance)| distance.is_finite() && distance <= threshold)
+    }
+}
+
 /// Symmetric dissimilarity matrix.
 /// No metric assumptions: entries need not satisfy the triangle inequality.
 /// Entries must be non-negative and not NaN; +inf is legal and equivalent
@@ -50,23 +85,26 @@ impl DistanceMatrix {
         let start = if self.square {
             i * self.n
         } else {
-            i * (i - 1) / 2
+            i * i.saturating_sub(1) / 2
         };
         &self.data[start..start + i]
+    }
+
+    pub(super) fn lower_edges(&self) -> impl Iterator<Item = (usize, usize, f64)> + '_ {
+        (1..self.n).flat_map(|i| {
+            self.lower_row(i)
+                .iter()
+                .enumerate()
+                .map(move |(j, &distance)| (i, j, distance))
+        })
     }
 
     /// Count the pairs that enter the complex at `threshold`: finite and at
     /// or below it. One pass over the condensed triangle, no allocation.
     pub(crate) fn count_edges_at(&self, threshold: f64) -> usize {
-        (1..self.n)
-            .map(|i| {
-                self.lower_row(i)
-                    .iter()
-                    .filter(|d| d.is_finite() && **d <= threshold)
-                    .count()
-            })
-            .sum()
+        LowerTriangle::count_edges_at(self, threshold)
     }
+
     /// Default threshold: the minimum over i of the maximum over j of d(i, j).
     /// Past that radius the complex is a cone and acquires no further homology.
     pub fn enclosing_radius(&self) -> f64 {

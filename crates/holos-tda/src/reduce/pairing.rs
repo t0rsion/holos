@@ -4,78 +4,62 @@ use crate::distances::Distances;
 use crate::field::Coeffs;
 use crate::simplex::Simplex;
 
-use super::{ApparentPair, Engine, PairScratch, PairTable, Pairing};
+use super::{ApparentPair, Engine, PairScratch, Pairing};
 
 impl<'a, C: Coeffs + Sync, D: Distances + Sync> Engine<'a, C, D> {
-    /// Give `table` the pairwise distances of `simplex` up to vertex
-    /// position `upto`. A table that already holds them reads nothing, and
-    /// an edge's one distance is its diameter, so an edge reads nothing
-    /// either.
-    fn base_table(&self, vertices: &[usize], simplex: Simplex, table: &mut PairTable, upto: usize) {
-        let owner = (simplex.index, vertices.len());
-        if !table.holds(owner) {
-            table.reset(owner);
-            if vertices.len() == 2 {
-                debug_assert_eq!(self.dist.get(vertices[0], vertices[1]), simplex.diameter);
-                table.set_edge(simplex.diameter);
+    /// Find the highest vertex position whose removal preserves the diameter.
+    fn equal_facet_position(&self, vertices: &[usize], diameter: f64) -> Option<usize> {
+        if vertices.len() < 2 {
+            return None;
+        }
+        let top = vertices.len() - 1;
+        if diameter == 0.0 {
+            return Some(top);
+        }
+        if top < 2 {
+            return None;
+        }
+        for (q, &v) in vertices[..top].iter().enumerate().skip(1) {
+            if vertices[..q]
+                .iter()
+                .any(|&u| self.dist.get(u, v) == diameter)
+            {
+                return Some(top);
             }
         }
-        table.fill(self.dist, vertices, upto);
-    }
-
-    /// Read the distance from `added` to each simplex vertex, in vertex
-    /// order. `at` is the position `added` takes among them, so each read
-    /// takes the lower vertex first, as the diameter fold does.
-    fn added_distances(&self, vertices: &[usize], added: usize, at: usize, out: &mut Vec<f64>) {
-        out.clear();
-        for &v in &vertices[..at] {
-            out.push(self.dist.get(v, added));
-        }
-        for &v in &vertices[at..] {
-            out.push(self.dist.get(added, v));
+        // Every longest edge meets the highest vertex. If none avoids the
+        // second highest, the edge joining those two is the unique maximum.
+        if vertices[..top - 1]
+            .iter()
+            .any(|&u| self.dist.get(u, vertices[top]) == diameter)
+        {
+            Some(top - 1)
+        } else {
+            Some(top - 2)
         }
     }
 
-    /// Return the first facet in ripser's facet order with the same
-    /// diameter, its enumerator position k for the boundary sign, and the
-    /// vertex it drops. `vertices` must be the vertex set of `simplex`, and
-    /// `table` must be its pairwise distances or empty. `facet_verts` ends
-    /// holding the returned facet's vertices.
-    ///
-    /// The walk reads no distance twice and runs no binary search. Dropping
-    /// vertex position k takes the facet index from `idx_below - C(v_k,
-    /// k+1) + idx_above`, the identity `FacetIter` runs after its search,
-    /// and the facet diameter is the largest distance in `table` that
-    /// avoids position k.
+    /// Return the first facet of equal diameter, its sign position, and the omitted vertex.
     pub(super) fn zero_pivot_facet_with(
         &self,
         vertices: &[usize],
         simplex: Simplex,
-        table: &mut PairTable,
         facet_verts: &mut Vec<usize>,
     ) -> Option<(Simplex, usize, usize)> {
-        let m = vertices.len();
-        let mut idx_below = simplex.index;
-        let mut idx_above = 0u64;
-        for k in (0..m).rev() {
-            // Dropping the top vertex leaves the pairs below it, so that
-            // facet needs one position less than the rest.
-            let upto = if k + 1 == m { m - 1 } else { m };
-            self.base_table(vertices, simplex, table, upto);
-            let removed = vertices[k];
-            let below = self.bt.get(removed, k + 1);
-            let index = idx_below - below + idx_above;
-            let d = table.omit_max(m, k);
-            if d == simplex.diameter {
-                facet_verts.clear();
-                facet_verts.extend_from_slice(&vertices[..k]);
-                facet_verts.extend_from_slice(&vertices[k + 1..]);
-                return Some((Simplex { diameter: d, index }, k, removed));
-            }
-            idx_below -= below;
-            idx_above += self.bt.get(removed, k);
+        let diameter = simplex.diameter;
+        let k = self.equal_facet_position(vertices, diameter)?;
+        // Only vertices above the omission change their binomial order.
+        let mut below = simplex.index - self.bt.get(vertices[k], k + 1);
+        let mut above = 0;
+        for (i, &v) in vertices.iter().enumerate().skip(k + 1) {
+            below -= self.bt.get(v, i + 1);
+            above += self.bt.get(v, i);
         }
-        None
+        let index = below + above;
+        facet_verts.clear();
+        facet_verts.extend_from_slice(&vertices[..k]);
+        facet_verts.extend_from_slice(&vertices[k + 1..]);
+        Some((Simplex { diameter, index }, k, vertices[k]))
     }
 
     /// Return the first cofacet in descending index order with the same
@@ -91,35 +75,22 @@ impl<'a, C: Coeffs + Sync, D: Distances + Sync> Engine<'a, C, D> {
         simplex: Simplex,
         dim: usize,
     ) -> Option<(Simplex, usize, usize)> {
-        self.dist.for_each_cofacet_bounded(
-            &self.bt,
-            simplex,
-            vertices,
-            dim,
-            false,
-            simplex.diameter,
-            |cf| {
-                ControlFlow::Break((
-                    Simplex {
-                        diameter: cf.diameter,
-                        index: cf.index,
-                    },
-                    cf.k,
-                    cf.vertex,
-                ))
-            },
-        )
+        self.cofacets(simplex, vertices, dim, simplex.diameter, |cf| {
+            ControlFlow::Break((
+                Simplex {
+                    diameter: cf.diameter,
+                    index: cf.index,
+                },
+                cf.k,
+                cf.vertex,
+            ))
+        })
     }
 
-    /// Classify `simplex` against the zero-apparent pairing, in the direction
-    /// the caller asks for. `Some` means both halves agree: the partner's
-    /// zero pivot in the opposite direction is `simplex` itself.
+    /// Return the apparent partner if both zero pivots agree.
     ///
-    /// `vertices` must be the vertex set of `simplex`, ascending. The kernel
-    /// builds the partner's vertex set from it, by dropping one vertex or by
-    /// inserting one, and never unranks the partner. On `Some` the partner's
-    /// vertices stay in the scratch, in `scratch.facet` under
-    /// [`Pairing::Facet`] and in `scratch.cofacet` under [`Pairing::Cofacet`].
+    /// The caller supplies the vertices in ascending order. On success the
+    /// partner's vertices stay in `scratch.facet` or `scratch.cofacet`.
     pub(crate) fn zero_apparent(
         &self,
         vertices: &[usize],
@@ -128,35 +99,24 @@ impl<'a, C: Coeffs + Sync, D: Distances + Sync> Engine<'a, C, D> {
         pairing: Pairing,
         scratch: &mut PairScratch,
     ) -> Option<ApparentPair> {
-        let PairScratch {
-            facet,
-            cofacet,
-            base,
-            cofacet_table,
-            added,
-        } = scratch;
+        let PairScratch { facet, cofacet } = scratch;
         match pairing {
             Pairing::Facet => {
-                let (f, k, _) = self.zero_pivot_facet_with(vertices, simplex, base, facet)?;
+                let (f, k, _) = self.zero_pivot_facet_with(vertices, simplex, facet)?;
                 let (back, _, _) = self.zero_pivot_cofacet_with(facet, f, dim - 1)?;
                 (back.index == simplex.index).then_some(ApparentPair { other: f, k })
             }
             Pairing::Cofacet => {
                 let (c, k, vertex) = self.zero_pivot_cofacet_with(vertices, simplex, dim)?;
-                insert_vertex(cofacet, vertices, vertex, k);
-                // The cofacet's facets come off the top, and dropping the
-                // added vertex leaves `simplex` itself, whose diameter is
-                // the cofacet's. No facet exceeds that, so the back-check
-                // stops at `simplex` at the latest. With the added vertex on
-                // top it stops there at once, and reads nothing.
-                if k == vertices.len() {
-                    return Some(ApparentPair { other: c, k });
+                // At least one of the three highest vertices lies outside
+                // any longest edge, so a lower omission cannot come first.
+                if k + 2 < vertices.len() {
+                    return None;
                 }
-                self.base_table(vertices, simplex, base, vertices.len());
-                self.added_distances(vertices, vertex, k, added);
-                cofacet_table.fill_cofacet((c.index, cofacet.len()), base, added, k);
-                let (back, _, _) = self.zero_pivot_facet_with(cofacet, c, cofacet_table, facet)?;
-                (back.index == simplex.index).then_some(ApparentPair { other: c, k })
+                insert_vertex(cofacet, vertices, vertex, k);
+                let first = k == vertices.len()
+                    || self.equal_facet_position(cofacet, c.diameter) == Some(k);
+                first.then_some(ApparentPair { other: c, k })
             }
         }
     }
@@ -176,6 +136,7 @@ impl<'a, C: Coeffs + Sync, D: Distances + Sync> Engine<'a, C, D> {
                 .is_some()
     }
 }
+
 /// Write `vertices` with `added` inserted at position `at` into `out`. The
 /// caller passes the enumerator's own position, so the insertion costs no
 /// search.

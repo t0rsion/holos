@@ -33,14 +33,12 @@ jobs:
           v_check=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/holos-tda-check/Cargo.toml | head -1)
           v_py=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/holos-tda-py/Cargo.toml | head -1)
           v_proj=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/holos-tda-py/pyproject.toml | head -1)
-          v_collapse=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/collapse-bench/Cargo.toml | head -1)
           v_engine=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/engine-bench/Cargo.toml | head -1)
-          v_program=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/program-bench/Cargo.toml | head -1)
           v_research=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/research-bench/Cargo.toml | head -1)
-          echo "core=$v_core check=$v_check py=$v_py pyproject=$v_proj collapse=$v_collapse engine=$v_engine program=$v_program research=$v_research ref=$GITHUB_REF"
+          echo "core=$v_core check=$v_check py=$v_py pyproject=$v_proj engine=$v_engine research=$v_research ref=$GITHUB_REF"
           [ "$v_core" = "$v_check" ] && [ "$v_core" = "$v_py" ] && [ "$v_core" = "$v_proj" ] \
-            && [ "$v_core" = "$v_collapse" ] && [ "$v_core" = "$v_engine" ] \
-            && [ "$v_core" = "$v_program" ] && [ "$v_core" = "$v_research" ] \
+            && [ "$v_core" = "$v_engine" ] \
+            && [ "$v_core" = "$v_research" ] \
             || { echo "version mismatch"; exit 1; }
           if [[ "$GITHUB_REF" == refs/tags/* ]]; then
             [ "$GITHUB_REF" = "refs/tags/v$v_core" ] || { echo "tag does not match version v$v_core"; exit 1; }
@@ -108,25 +106,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y z3
           z3 --version
-          for model in formal/v07/check.sh formal/v09/check.sh formal/v10/check.sh; do
+          for model in formal/v07/check.sh formal/v09/check.sh; do
             timeout --foreground --signal=TERM --kill-after=30s 10m "$model"
           done
       - name: Package, extract, and test published crates at the MSRV
-        run: |
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/holos-tda/Cargo.toml | head -1)
-          cargo +stable package -p holos-tda --locked
-          cargo +stable package -p holos-tda-check --locked
-          mkdir -p "$RUNNER_TEMP/pkg/core" "$RUNNER_TEMP/pkg/checker"
-          tar xzf "target/package/holos-tda-$version.crate" -C "$RUNNER_TEMP/pkg/core"
-          tar xzf "target/package/holos-tda-check-$version.crate" -C "$RUNNER_TEMP/pkg/checker"
-          (
-            cd "$RUNNER_TEMP/pkg/core/holos-tda-$version"
-            cargo +1.85 test
-          )
-          (
-            cd "$RUNNER_TEMP/pkg/checker/holos-tda-check-$version"
-            cargo +1.85 test
-          )
+        run: tools/test-packages.sh stable 1.85
 
   linux:
     needs: [version-check]
@@ -148,11 +132,12 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: wheels-linux-${{ matrix.target }}
-          path: crates/holos-tda-py/dist
+          path: crates/holos-tda-py/dist/*.whl
+          if-no-files-found: error
 
   macos:
     needs: [version-check]
-    runs-on: macos-14
+    runs-on: macos-15
     strategy:
       matrix:
         target: [x86_64, aarch64]
@@ -169,7 +154,8 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: wheels-macos-${{ matrix.target }}
-          path: crates/holos-tda-py/dist
+          path: crates/holos-tda-py/dist/*.whl
+          if-no-files-found: error
 
   windows:
     needs: [version-check]
@@ -187,7 +173,8 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: wheels-windows-x86_64
-          path: crates/holos-tda-py/dist
+          path: crates/holos-tda-py/dist/*.whl
+          if-no-files-found: error
 
   # maturin sdist has no --locked; the path dependency pins the bundled core
   # exactly, and sdist-smoke builds the resulting archive.
@@ -204,7 +191,8 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: sdist
-          path: crates/holos-tda-py/dist
+          path: crates/holos-tda-py/dist/*.tar.gz
+          if-no-files-found: error
 
   sdist-smoke:
     needs: [sdist]
@@ -215,16 +203,18 @@ jobs:
         with:
           python-version: "3.12"
       - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build -p holos-tda-check --locked
       - uses: actions/download-artifact@v4
         with:
           name: sdist
           path: dist
       - run: |
-          pip install pytest dist/*.tar.gz
+          pip install pytest numpy scipy ripser dist/*.tar.gz
           python crates/holos-tda-py/tests/smoke.py
-          python -m pytest crates/holos-tda-py/tests/bipersistence.py
-      - run: cargo build -p holos-tda-check --locked
-      - run: python crates/holos-tda-py/tests/checked_workflows.py
+          python -m pytest crates/holos-tda-py/tests/{batch,batch_features,batch_witness,bipersistence,ripser_compat,rips_cycles,sensitivity}.py
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pytest crates/holos-tda-py/tests/torch_*.py
+          python crates/holos-tda-py/tests/checked_workflows.py
         env:
           HOLOS_CHECK_BIN: ${{ github.workspace }}/target/debug/holos-check
       - run: |
@@ -233,16 +223,11 @@ jobs:
           persistent=$(find "$RUNNER_TEMP/holos-sdist" -path '*/tests/persistent.py' -print -quit)
           test -n "$persistent"
           python -m pytest "$persistent"
-          advanced=$(find "$RUNNER_TEMP/holos-sdist" -name checked_advanced_workflows.py -print -quit)
-          test -n "$advanced"
-          python "$advanced"
         env:
           HOLOS_CHECK_BIN: ${{ github.workspace }}/target/debug/holos-check
 
-  # Install the built linux x86_64 wheel and run the smoke tests (license
-  # texts present, pdist ordering, sparse, moduli, threads, console script).
   smoke:
-    needs: [linux]
+    needs: [linux, macos, windows, sdist]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -251,15 +236,48 @@ jobs:
           python-version: "3.12"
       - uses: actions/download-artifact@v4
         with:
-          name: wheels-linux-x86_64
           path: dist
-      - run: |
-          pip install pytest dist/*.whl
+      - name: Check the five wheels and the source distribution
+        shell: python
+        run: |
+          import re
+          import tomllib
+          from pathlib import Path
+
+          def manylinux(arch):
+              tag = rf"manylinux(?:_\d+_\d+|\d+)_{arch}"
+              return rf"{tag}(?:\.{tag})*"
+
+          manifest = Path("crates/holos-tda-py/pyproject.toml")
+          version = tomllib.loads(manifest.read_text())["project"]["version"]
+          package = re.escape(f"holos_tda-{version}")
+          wheel = f"{package}-cp39-abi3"
+          expected = {
+              "wheels-linux-x86_64": rf"{wheel}-{manylinux('x86_64')}\.whl",
+              "wheels-linux-aarch64": rf"{wheel}-{manylinux('aarch64')}\.whl",
+              "wheels-macos-x86_64": rf"{wheel}-macosx_\d+_\d+_x86_64\.whl",
+              "wheels-macos-aarch64": rf"{wheel}-macosx_\d+_\d+_arm64\.whl",
+              "wheels-windows-x86_64": rf"{wheel}-win_amd64\.whl",
+              "sdist": rf"{package}\.tar\.gz",
+          }
+          dist = Path("dist")
+          mismatch = {path.name for path in dist.iterdir()} ^ expected.keys()
+          if mismatch:
+              raise SystemExit(f"Missing or unexpected artifacts {sorted(mismatch)}")
+          for artifact, pattern in expected.items():
+              files = list((dist / artifact).iterdir())
+              if len(files) != 1 or not files[0].is_file():
+                  raise SystemExit(f"Expected one file in {artifact}, found {files}")
+              if not re.fullmatch(pattern, files[0].name):
+                  raise SystemExit(f"Unexpected distribution {files[0]} for holos-tda {version}")
+      - name: Test the Linux x86_64 wheel
+        run: |
+          pip install pytest dist/wheels-linux-x86_64/*.whl
           python crates/holos-tda-py/tests/smoke.py
           python -m pytest crates/holos-tda-py/tests/bipersistence.py
           python - <<'EOF'
-          import glob, sys, zipfile
-          whl = glob.glob("dist/*.whl")[0]
+          import glob, zipfile
+          whl = glob.glob("dist/wheels-linux-x86_64/*.whl")[0]
           names = zipfile.ZipFile(whl).namelist()
           licenses = [n for n in names if "licenses/" in n]
           assert any("LICENSE-MIT" in n for n in licenses), names
@@ -287,9 +305,6 @@ jobs:
         env:
           HOLOS_CHECK_BIN: ${{ github.workspace }}/target/debug/holos-check
       - run: python -m pytest crates/holos-tda-py/tests/persistent.py
-        env:
-          HOLOS_CHECK_BIN: ${{ github.workspace }}/target/debug/holos-check
-      - run: python crates/holos-tda-py/tests/checked_advanced_workflows.py
         env:
           HOLOS_CHECK_BIN: ${{ github.workspace }}/target/debug/holos-check
 

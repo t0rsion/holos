@@ -2,13 +2,12 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use sha2::{Digest, Sha256};
 
+use crate::linear::{Vector, nullspace, rref};
 use crate::{ProofError, ProofLimits};
 
 use super::complex::{
-    adjacency, boundary_row, coboundary_space, flag_dimensions, quotient_basis,
-    validate_incidence_count,
+    adjacency, boundary_row, coboundary_space, flag_dimensions, simplex_positions,
 };
-use super::linear::{Vector, nullspace, reduce, rref};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Edge {
@@ -22,7 +21,19 @@ pub(crate) struct MapTerm {
     pub(crate) coefficient: u32,
 }
 
+pub(super) fn map_terms(vector: &Vector) -> Vec<MapTerm> {
+    vector
+        .0
+        .iter()
+        .map(|(&target, &coefficient)| MapTerm {
+            target,
+            coefficient,
+        })
+        .collect()
+}
+
 pub(crate) struct Space {
+    pub(crate) triangle_count: usize,
     simplices: Vec<Vec<usize>>,
     coboundaries: Vec<Vector>,
     basis: Vec<Vector>,
@@ -66,31 +77,16 @@ impl Space {
         terms: &[(Edge, u32)],
         modulus: u32,
     ) -> Result<Vec<MapTerm>, ProofError> {
-        let positions = self
-            .simplices
-            .iter()
-            .cloned()
-            .enumerate()
-            .map(|(position, simplex)| (simplex, position))
-            .collect::<BTreeMap<_, _>>();
+        let positions = simplex_positions(&self.simplices);
         let mut vector = Vector::default();
         for &(edge, coefficient) in terms {
             let position = positions
-                .get(&vec![edge.u, edge.v])
+                .get([edge.u, edge.v].as_slice())
                 .copied()
                 .ok_or_else(|| ProofError::new("circular cocycle uses an inactive edge"))?;
-            vector.insert(position, coefficient);
+            vector.insert_nonzero(position, coefficient);
         }
-        reduce(&mut vector, &self.coboundaries, u64::from(modulus));
-        let coordinates = coordinates(&vector, &self.basis, u64::from(modulus))?;
-        Ok(coordinates
-            .0
-            .into_iter()
-            .map(|(target, coefficient)| MapTerm {
-                target,
-                coefficient,
-            })
-            .collect())
+        Ok(map_terms(&self.coordinates(vector, modulus)?))
     }
 
     pub(crate) fn id(
@@ -131,148 +127,39 @@ impl Space {
         hash.finalize().into()
     }
 
-    pub(crate) fn canonical_subspace(
-        &self,
-        rows: &[Vec<MapTerm>],
-        modulus: u32,
-    ) -> Result<Vec<Vec<MapTerm>>, ProofError> {
-        let vectors = rows
-            .iter()
-            .map(|row| {
-                if row.windows(2).any(|pair| pair[0].target >= pair[1].target)
-                    || row.iter().any(|term| {
-                        term.target >= self.rank()
-                            || term.coefficient == 0
-                            || term.coefficient >= modulus
-                    })
-                {
-                    return Err(ProofError::new(
-                        "synthesis target coordinates are not canonical",
-                    ));
-                }
-                let mut vector = Vector::default();
-                for term in row {
-                    vector.insert(term.target, term.coefficient);
-                }
-                Ok(vector)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rref(vectors, modulus as u64)
-            .into_iter()
-            .map(|row| {
-                row.0
-                    .into_iter()
-                    .map(|(target, coefficient)| MapTerm {
-                        target,
-                        coefficient,
-                    })
-                    .collect()
-            })
-            .collect())
-    }
-
-    pub(crate) fn subspace_intersection_rank_from(
-        &self,
-        source: &Self,
-        subspace: &[Vec<MapTerm>],
-        modulus: u32,
-    ) -> Result<usize, ProofError> {
-        let (columns, _) = source.restriction_to(self, modulus)?;
-        let image = columns
-            .into_iter()
-            .map(|column| {
-                let mut row = Vector::default();
-                for term in column {
-                    row.insert(term.target, term.coefficient);
-                }
-                row
-            })
-            .collect::<Vec<_>>();
-        let target = subspace
-            .iter()
-            .map(|terms| {
-                let mut row = Vector::default();
-                for term in terms {
-                    row.insert(term.target, term.coefficient);
-                }
-                row
-            })
-            .collect::<Vec<_>>();
-        let modulus = modulus as u64;
-        let image_rank = rref(image.clone(), modulus).len();
-        let target_rank = target.len();
-        let union_rank = rref(image.into_iter().chain(target).collect(), modulus).len();
-        image_rank
-            .checked_add(target_rank)
-            .and_then(|sum| sum.checked_sub(union_rank))
-            .ok_or_else(|| ProofError::new("synthesis intersection rank is invalid"))
-    }
-
     pub(crate) fn restriction_to(
         &self,
         target: &Self,
         modulus: u32,
-    ) -> Result<(Vec<Vec<MapTerm>>, usize), ProofError> {
-        let positions: BTreeMap<_, _> = target
-            .simplices
-            .iter()
-            .cloned()
-            .enumerate()
-            .map(|(position, simplex)| (simplex, position))
-            .collect();
-        let mut coordinate_rows = Vec::with_capacity(self.basis.len());
+    ) -> Result<Vec<Vector>, ProofError> {
+        let positions = simplex_positions(&target.simplices);
         let mut columns = Vec::with_capacity(self.basis.len());
         for vector in &self.basis {
             let mut restricted = Vector::default();
             for (&position, &coefficient) in &vector.0 {
-                if let Some(&target_position) = positions.get(&self.simplices[position]) {
-                    restricted.insert(target_position, coefficient);
+                if let Some(&target_position) = positions.get(self.simplices[position].as_slice()) {
+                    restricted.insert_nonzero(target_position, coefficient);
                 }
             }
-            reduce(&mut restricted, &target.coboundaries, modulus as u64);
-            let coordinates = coordinates(&restricted, &target.basis, modulus as u64)?;
-            columns.push(
-                coordinates
-                    .0
-                    .iter()
-                    .map(|(&target, &coefficient)| MapTerm {
-                        target,
-                        coefficient,
-                    })
-                    .collect(),
-            );
-            coordinate_rows.push(coordinates);
+            columns.push(target.coordinates(restricted, modulus)?);
         }
-        let rank = rref(coordinate_rows, modulus as u64).len();
-        Ok((columns, rank))
+        Ok(columns)
     }
 
-    pub(crate) fn target_in_image_from(
-        &self,
-        source: &Self,
-        target_basis: usize,
-        modulus: u32,
-    ) -> Result<bool, ProofError> {
-        if target_basis >= self.basis.len() {
+    fn coordinates(&self, mut residual: Vector, modulus: u32) -> Result<Vector, ProofError> {
+        residual.reduce(&self.coboundaries, modulus);
+        let mut output = Vector::default();
+        for (position, row) in self.basis.iter().enumerate() {
+            if let Some(coefficient) = residual.eliminate(row, modulus) {
+                output.insert_nonzero(position, coefficient);
+            }
+        }
+        if !residual.0.is_empty() {
             return Err(ProofError::new(
-                "cohomology intervention target basis is out of range",
+                "restriction is outside the target cohomology basis",
             ));
         }
-        let (columns, _) = source.restriction_to(self, modulus)?;
-        let rows = columns
-            .into_iter()
-            .map(|column| {
-                let mut row = Vector::default();
-                for term in column {
-                    row.insert(term.target, term.coefficient);
-                }
-                row
-            })
-            .collect();
-        let mut target = Vector::default();
-        target.insert(target_basis, 1);
-        reduce(&mut target, &rref(rows, modulus as u64), modulus as u64);
-        Ok(target.is_zero())
+        Ok(output)
     }
 }
 
@@ -286,36 +173,33 @@ fn build_space(
 ) -> Result<Space, ProofError> {
     let adjacency = adjacency(vertex_count, edges);
     let dimensions = flag_dimensions(vertex_count, dimension, &adjacency, limits)?;
-    validate_incidence_count(&dimensions, dimension, limits)?;
     let q_simplices = &dimensions[dimension];
-    let positions: BTreeMap<_, _> = q_simplices
-        .iter()
-        .cloned()
-        .enumerate()
-        .map(|(position, simplex)| (simplex, position))
-        .collect();
-    let cocycles = if gauge_h1 {
+    let positions = simplex_positions(q_simplices);
+    let mut cocycles = if gauge_h1 {
         gauged_h1_cocycles(
             vertex_count,
             q_simplices,
             &dimensions[dimension + 1],
             &positions,
             &adjacency,
-            modulus as u64,
+            modulus,
         )?
     } else {
         let equations = dimensions[dimension + 1]
             .iter()
-            .map(|simplex| boundary_row(simplex, &positions, modulus as u64))
+            .map(|simplex| boundary_row(simplex, &positions, modulus))
             .collect::<Result<Vec<_>, _>>()?;
-        nullspace(equations, q_simplices.len(), modulus as u64)
+        nullspace(equations, q_simplices.len(), modulus).collect()
     };
-    let coboundaries = coboundary_space(&dimensions, dimension, q_simplices, modulus)?;
-    let quotient = quotient_basis(cocycles, &coboundaries, modulus);
+    let coboundaries = coboundary_space(&dimensions, dimension, modulus)?;
+    for cocycle in &mut cocycles {
+        cocycle.reduce(&coboundaries, modulus);
+    }
     Ok(Space {
+        triangle_count: dimensions.get(2).map_or(0, Vec::len),
         simplices: q_simplices.clone(),
         coboundaries,
-        basis: rref(quotient, modulus as u64),
+        basis: rref(cocycles, modulus),
     })
 }
 
@@ -323,9 +207,9 @@ fn gauged_h1_cocycles(
     vertex_count: usize,
     edges: &[Vec<usize>],
     triangles: &[Vec<usize>],
-    positions: &BTreeMap<Vec<usize>, usize>,
+    positions: &BTreeMap<&[usize], usize>,
     adjacency: &[BTreeSet<usize>],
-    modulus: u64,
+    modulus: u32,
 ) -> Result<Vec<Vector>, ProofError> {
     let forest = spanning_forest(vertex_count, adjacency);
     // Every cocycle class has one representative with zero forest-edge values.
@@ -348,18 +232,17 @@ fn gauged_h1_cocycles(
             let mut restricted = Vector::default();
             for (&position, &coefficient) in &full.0 {
                 if let Some(cotree_position) = cotree_positions[position] {
-                    restricted.insert(cotree_position, coefficient);
+                    restricted.insert_nonzero(cotree_position, coefficient);
                 }
             }
             Ok(restricted)
         })
         .collect::<Result<Vec<_>, ProofError>>()?;
     Ok(nullspace(equations, cotree.len(), modulus)
-        .into_iter()
         .map(|row| {
             let mut expanded = Vector::default();
             for (&cotree_position, &coefficient) in &row.0 {
-                expanded.insert(cotree[cotree_position], coefficient);
+                expanded.insert_nonzero(cotree[cotree_position], coefficient);
             }
             expanded
         })
@@ -393,24 +276,6 @@ fn spanning_forest(vertex_count: usize, adjacency: &[BTreeSet<usize>]) -> BTreeS
     forest
 }
 
-fn coordinates(vector: &Vector, basis: &[Vector], modulus: u64) -> Result<Vector, ProofError> {
-    let mut residual = vector.clone();
-    let mut output = Vector::default();
-    for (position, basis_vector) in basis.iter().enumerate() {
-        let pivot = basis_vector.leading().unwrap().0;
-        if let Some(&coefficient) = residual.0.get(&pivot) {
-            output.insert(position, coefficient);
-            residual.add_scaled(basis_vector, modulus - u64::from(coefficient), modulus);
-        }
-    }
-    if !residual.is_zero() {
-        return Err(ProofError::new(
-            "zigzag restriction is outside the target cohomology basis",
-        ));
-    }
-    Ok(output)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -429,8 +294,35 @@ mod tests {
         edges
     }
 
-    fn rows(vectors: &[Vector]) -> Vec<BTreeMap<usize, u32>> {
-        vectors.iter().map(|vector| vector.0.clone()).collect()
+    #[test]
+    fn expansion_stops_at_the_first_excess_incidence_or_simplex() {
+        let edges = graph_edges(4, 0b11_1111);
+        let check = |max_edges, max_triangles, max_terms| {
+            let limits = ProofLimits {
+                max_edges,
+                max_triangles,
+                max_terms,
+                ..ProofLimits::default()
+            };
+            Space::build(4, 1, &edges, 5, limits).map(|space| space.triangle_count)
+        };
+        // Six edges cost 12 incidences. The second triangle brings the count to 18.
+        let incidence = ProofError::new("cohomology incidence count exceeds its limit");
+        assert_eq!(check(3, 4, 5), Err(incidence.clone()));
+        assert_eq!(check(6, 2, 17), Err(incidence));
+        assert_eq!(
+            check(2, 4, 5),
+            Err(ProofError::new(
+                "dimension 1 cohomology simplex count exceeds 2"
+            ))
+        );
+        assert_eq!(
+            check(6, 1, 17),
+            Err(ProofError::new(
+                "dimension 2 cohomology simplex count exceeds 1"
+            ))
+        );
+        assert_eq!(check(6, 4, 24), Ok(4));
     }
 
     fn basis_terms(space: &Space, vector: &Vector) -> Vec<(Edge, u32)> {
@@ -491,13 +383,11 @@ mod tests {
             "simplex order differs for n={vertex_count}, p={modulus}"
         );
         assert_eq!(
-            rows(&gauged.coboundaries),
-            rows(&unrestricted.coboundaries),
+            gauged.coboundaries, unrestricted.coboundaries,
             "coboundaries differ for n={vertex_count}, p={modulus}"
         );
         assert_eq!(
-            rows(&gauged.basis),
-            rows(&unrestricted.basis),
+            gauged.basis, unrestricted.basis,
             "basis differs for n={vertex_count}, p={modulus}"
         );
         assert_eq!(

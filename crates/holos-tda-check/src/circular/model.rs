@@ -1,15 +1,17 @@
-use crate::cohomology::{Edge, MapTerm, Space};
+use crate::cohomology::{Edge, MapTerm};
 use crate::{ProofError, ProofLimits};
 
 pub(super) const MAGIC: &[u8; 8] = b"HOLOSCC\0";
 pub(super) const VERSION: u16 = 1;
-pub(super) const F64_BITS_CODEC: u8 = 1;
 
 /// Limits for an independently checked circular-coordinate artifact.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct CircularProofLimits {
     /// General byte, graph, simplex, and term limits.
+    ///
+    /// Edge and triangle limits apply to the total across encoded states.
+    /// The checker applies the same limits separately to the intersection.
     pub proof: ProofLimits,
     /// Largest accepted relative normal-equation residual tolerance.
     pub max_tolerance: f64,
@@ -68,20 +70,60 @@ pub struct VerifiedCircularCoordinate {
     pub ambiguity_rank: usize,
 }
 
+/// The summary and phase data from a checked `HOLOSCC` artifact.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VerifiedCircularPhases {
+    /// Counts and numerical claims across both states when a continuation exists.
+    pub summary: VerifiedCircularCoordinate,
+    /// Phases on the first graph.
+    pub source: VerifiedPhases,
+    /// Phases on the second graph, present only for a unique nonzero continuation.
+    pub continued: Option<VerifiedPhases>,
+}
+
+/// A checked vertex potential and its component origins at one scale.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VerifiedPhases {
+    pub(crate) potential: Vec<f64>,
+    pub(crate) roots: Vec<usize>,
+}
+
+impl VerifiedPhases {
+    /// Return `(root, phase)` pairs in vertex order, including isolated vertices.
+    ///
+    /// The root is the smallest vertex in the active component. Phases are
+    /// in turns in `[0, 1)`. Each component has its own origin.
+    pub fn component_phases(&self) -> impl ExactSizeIterator<Item = (usize, f64)> + '_ {
+        self.roots
+            .iter()
+            .copied()
+            .zip(self.potential.iter().copied().map(canonical_phase))
+    }
+}
+
+fn canonical_phase(value: f64) -> f64 {
+    let phase = value.rem_euclid(1.0);
+    if phase >= 1.0 || phase == 0.0 {
+        0.0
+    } else {
+        phase
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Claim {
     pub(super) modulus: u32,
     pub(super) scale: f64,
     pub(super) tolerance: f64,
-    pub(super) states: Vec<StateClaim>,
+    pub(super) graph: GraphClaim,
+    pub(super) coordinate: CoordinateClaim,
     pub(super) continuation: Option<ContinuationClaim>,
 }
 
 #[derive(Debug)]
-pub(super) struct StateClaim {
+pub(super) struct GraphClaim {
     pub(super) vertex_count: usize,
     pub(super) edges: Vec<Edge>,
-    pub(super) coordinate: Option<CoordinateClaim>,
 }
 
 #[derive(Debug)]
@@ -97,6 +139,8 @@ pub(super) struct CoordinateClaim {
 
 #[derive(Debug)]
 pub(super) struct ContinuationClaim {
+    pub(super) graph: GraphClaim,
+    pub(super) coordinate: Option<CoordinateClaim>,
     pub(super) kind: VerifiedCircularContinuationKind,
     pub(super) target: Vec<MapTerm>,
     pub(super) ambiguity: Vec<Vec<MapTerm>>,
@@ -110,18 +154,6 @@ pub(crate) struct VerifiedCircularBinding {
     pub(crate) tolerance: f64,
     pub(crate) space: [u8; 32],
     pub(crate) class: Vec<MapTerm>,
-}
-
-pub(super) struct CheckedState {
-    pub(super) space: Space,
-    pub(super) relative_residual: Option<f64>,
-    pub(super) divisibility: Option<u64>,
-}
-
-pub(super) struct ClaimHeader {
-    pub(super) modulus: u32,
-    pub(super) scale: f64,
-    pub(super) tolerance: f64,
 }
 
 pub(super) struct CoordinateIdentity {
@@ -146,5 +178,18 @@ impl CircularProofLimits {
             return Err(ProofError::new("circular checker limits are invalid"));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::canonical_phase;
+
+    #[test]
+    fn canonical_phase_normalizes_wrap_boundaries() {
+        assert_eq!(canonical_phase(-1e-17).to_bits(), 0.0f64.to_bits());
+        assert_eq!(canonical_phase(-0.0).to_bits(), 0.0f64.to_bits());
+        assert_eq!(canonical_phase(2.25), 0.25);
+        assert_eq!(canonical_phase(-0.25), 0.75);
     }
 }

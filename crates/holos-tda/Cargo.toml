@@ -1,6 +1,6 @@
 [package]
 name = "holos-tda"
-version = "0.9.0"
+version = "0.10.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Vietoris-Rips persistence and checked degree-Rips modules"
@@ -14,7 +14,6 @@ readme = "../../README.md"
 include = [
     "src/**",
     "tests/**",
-    "examples/**",
     "build.rs",
     "LICENSE-APACHE",
     "LICENSE-MIT",
@@ -23,14 +22,18 @@ include = [
 [dependencies]
 rustc-hash = "2"
 fast-float2 = "0.2"
-clap = { version = "4", features = ["derive", "string"] }
+clap = { version = "4", features = ["derive", "string"], optional = true }
 rayon = "1"
 dashmap = "6"
 sha2 = "0.10"
-num-rational = "0.4"
-num-traits = "0.2"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true, features = ["float_roundtrip"] }
+
+[features]
+default = ["cli"]
+# The `holos` command line and its JSON output. Library users can turn it
+# off with `default-features = false` to drop clap and serde.
+cli = ["dep:clap", "dep:serde", "dep:serde_json"]
 
 [dev-dependencies]
 holos-tda-check = { path = "../holos-tda-check" }
@@ -39,3 +42,9 @@ proptest = "1"
 [[bin]]
 name = "holos"
 path = "src/bin/holos.rs"
+required-features = ["cli"]
+
+[[test]]
+name = "cli"
+path = "tests/cli.rs"
+required-features = ["cli"]

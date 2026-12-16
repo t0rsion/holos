@@ -5,7 +5,7 @@ use super::grade::{FiltrationError, FiltrationGrade, ScalarGrade, ScalarProjecti
 /// One simplex with a stable vertex key and a filtration grade.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FilteredSimplex<G> {
-    vertices: Vec<usize>,
+    pub(super) vertices: Vec<usize>,
     grade: G,
 }
 
@@ -66,6 +66,19 @@ impl<G: FiltrationGrade> FilteredSimplicialComplex<G> {
         Ok(complex)
     }
 
+    // Every face of a retained simplex is retained too.
+    pub(crate) fn skeleton(&self, dimension: usize) -> Self {
+        Self {
+            vertex_labels: self.vertex_labels.clone(),
+            simplices: self.simplices[..=dimension].to_vec(),
+        }
+    }
+
+    pub(crate) fn into_skeleton(mut self, dimension: usize) -> Self {
+        self.simplices.truncate(dimension + 1);
+        self
+    }
+
     /// Stable labels of all vertices in this complex.
     pub fn vertex_labels(&self) -> &[usize] {
         &self.vertex_labels
@@ -107,7 +120,7 @@ impl<G: FiltrationGrade> FilteredSimplicialComplex<G> {
 
     fn validate(&self) -> Result<(), FiltrationError> {
         let labels: BTreeSet<_> = self.vertex_labels.iter().copied().collect();
-        let mut grades = BTreeMap::<Vec<usize>, &G>::new();
+        let mut grades = BTreeMap::<&[usize], &G>::new();
         for (dimension, simplices) in self.simplices.iter().enumerate() {
             for simplex in simplices {
                 validate_simplex_key(simplex, dimension, &labels)?;
@@ -151,12 +164,9 @@ fn validate_simplex_key<G>(
 
 fn insert_simplex_grade<'a, G>(
     simplex: &'a FilteredSimplex<G>,
-    grades: &mut BTreeMap<Vec<usize>, &'a G>,
+    grades: &mut BTreeMap<&'a [usize], &'a G>,
 ) -> Result<(), FiltrationError> {
-    if grades
-        .insert(simplex.vertices.clone(), &simplex.grade)
-        .is_some()
-    {
+    if grades.insert(&simplex.vertices, &simplex.grade).is_some() {
         return Err(FiltrationError::new(format!(
             "simplex {:?} occurs more than once",
             simplex.vertices
@@ -169,8 +179,11 @@ fn validate_declared_vertices<G>(
     vertices: &[FilteredSimplex<G>],
     labels: &[usize],
 ) -> Result<(), FiltrationError> {
-    let declared: Vec<_> = vertices.iter().map(|simplex| simplex.vertices[0]).collect();
-    if declared != labels {
+    if vertices
+        .iter()
+        .map(|simplex| simplex.vertices[0])
+        .ne(labels.iter().copied())
+    {
         return Err(FiltrationError::new(
             "zero-dimensional simplices must match the vertex labels",
         ));
@@ -179,7 +192,7 @@ fn validate_declared_vertices<G>(
 }
 
 fn validate_faces<G: FiltrationGrade>(
-    grades: &BTreeMap<Vec<usize>, &G>,
+    grades: &BTreeMap<&[usize], &G>,
 ) -> Result<(), FiltrationError> {
     for (key, grade) in grades {
         if key.len() > 1 {
@@ -192,12 +205,12 @@ fn validate_faces<G: FiltrationGrade>(
 fn validate_simplex_faces<G: FiltrationGrade>(
     key: &[usize],
     grade: &G,
-    grades: &BTreeMap<Vec<usize>, &G>,
+    grades: &BTreeMap<&[usize], &G>,
 ) -> Result<(), FiltrationError> {
     for removed in 0..key.len() {
         let mut face = key.to_vec();
         face.remove(removed);
-        let face_grade = grades.get(&face).ok_or_else(|| {
+        let face_grade = grades.get(face.as_slice()).ok_or_else(|| {
             FiltrationError::new(format!("simplex {key:?} is missing the face {face:?}"))
         })?;
         if !face_grade.precedes(grade) {

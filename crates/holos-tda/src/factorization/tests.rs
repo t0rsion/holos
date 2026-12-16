@@ -15,21 +15,6 @@ fn graph(n: usize, pairs: &[(usize, usize)]) -> SparseDistanceMatrix {
     SparseDistanceMatrix::from_triplets(n, &edges).unwrap()
 }
 
-fn nested_zero_separator_graph(depth: usize) -> SparseDistanceMatrix {
-    let last = depth + 2;
-    let mut edges = Vec::with_capacity(2 * depth + 3);
-    edges.push((0, 1, 0.0));
-    for index in 0..depth {
-        let vertex = index + 2;
-        let previous = if index == 0 { 1 } else { vertex - 1 };
-        edges.push((0, vertex, 0.0));
-        edges.push((previous, vertex, 1.0));
-    }
-    edges.push((0, last, 0.0));
-    edges.push((1, last, 1.0));
-    SparseDistanceMatrix::from_triplets(last + 1, &edges).unwrap()
-}
-
 #[test]
 fn blocks_partition_edges_and_classify_bridges() {
     let matrix = graph(
@@ -66,7 +51,8 @@ fn forced_factorization_matches_whole_graph_over_fields_and_threads() {
             (offset, offset + 3),
         ]);
     }
-    pairs.extend([(3, 4), (7, 8)]);
+    // Two squares have diagonals and still need separate reductions.
+    pairs.extend([(3, 4), (7, 8), (4, 6), (8, 10)]);
     let matrix = graph(12, &pairs);
     for modulus in [2, 3, 5] {
         for threads in [1, 3] {
@@ -85,43 +71,87 @@ fn forced_factorization_matches_whole_graph_over_fields_and_threads() {
 }
 
 #[test]
-fn nested_separator_refinement_matches_exact_blocks() {
-    let (summary, blocks) = program_blocks(&nested_zero_separator_graph(3), None).unwrap();
-    assert_eq!(summary.separator_candidates_checked, 5);
-    assert!(summary.separator_search_complete);
-    assert_eq!(summary.zero_simplex_separators, 3);
-    assert_eq!(summary.widest_separator, 2);
-
-    let blocks: Vec<_> = blocks
-        .into_iter()
-        .map(|block| (block.vertices, block.edges))
-        .collect();
-    assert_eq!(
-        blocks,
-        vec![
-            (vec![0, 1, 2], vec![[0, 1], [0, 2], [1, 2]],),
-            (vec![0, 1, 5], vec![[0, 1], [0, 5], [1, 5]],),
-            (vec![0, 2, 3], vec![[0, 2], [0, 3], [2, 3]],),
-            (vec![0, 3, 4], vec![[0, 3], [0, 4], [3, 4]],),
-        ]
-    );
+fn small_blocks_match_whole_reduction_at_every_cut() {
+    let matrix = SparseDistanceMatrix::from_triplets(
+        12,
+        &[
+            (0, 1, -0.0),
+            (1, 2, 0.0),
+            (2, 3, 0.0),
+            (3, 0, 0.0),
+            (3, 4, 1.0),
+            (4, 5, 2.0),
+            (5, 6, 1.0),
+            (6, 7, 2.0),
+            (7, 4, 2.0),
+            (7, 8, 2.0),
+            (8, 9, 2.0),
+            (9, 7, f64::MAX),
+            (9, 10, f64::MAX),
+        ],
+    )
+    .unwrap();
+    let bits = |bar: &Bar| (bar.dim, bar.birth.to_bits(), bar.death.to_bits());
+    let invalid = RipsParams::new(1)
+        .with_modulus(4)
+        .with_factorization(GraphFactorization::Force);
+    assert!(rips_persistence_sparse(&matrix, &invalid).is_err());
+    for threshold in [-0.0, 1.0, 2.0, f64::INFINITY] {
+        for dim in [1, 2, usize::MAX] {
+            let whole = RipsParams::new(dim)
+                .with_threshold(threshold)
+                .with_modulus(32749);
+            let reference = rips_persistence_sparse(&matrix, &whole).unwrap();
+            for mode in [GraphFactorization::Auto, GraphFactorization::Force] {
+                let split = whole.clone().with_factorization(mode);
+                let actual = rips_persistence_sparse(&matrix, &split).unwrap();
+                assert!(
+                    actual
+                        .bars
+                        .iter()
+                        .map(bits)
+                        .eq(reference.bars.iter().map(bits))
+                );
+            }
+        }
+    }
 }
 
 #[test]
-fn deeply_nested_separator_refinement_uses_heap_stack() {
-    const DEPTH: usize = 4096;
-    let (summary, blocks) = program_blocks(&nested_zero_separator_graph(DEPTH), None).unwrap();
-
-    assert_eq!(summary.separator_candidates_checked, 2 * DEPTH - 1);
-    assert!(summary.separator_search_complete);
-    assert_eq!(summary.zero_simplex_separators, DEPTH);
-    assert_eq!(summary.widest_separator, 2);
-    assert_eq!(blocks.len(), DEPTH + 1);
-    assert!(
-        blocks
-            .iter()
-            .all(|block| block.vertices.len() == 3 && block.edges.len() == 3)
-    );
+fn factored_h0_counts_zero_weight_bridges_and_isolated_vertices() {
+    let matrix = SparseDistanceMatrix::from_triplets(
+        9,
+        &[
+            (0, 1, 0.0),
+            (1, 2, 1.0),
+            (0, 2, 1.0),
+            (2, 3, -0.0),
+            (3, 4, 2.0),
+            (4, 5, 2.0),
+            (3, 5, 2.0),
+            (5, 6, 1.0),
+            (6, 7, 3.0),
+        ],
+    )
+    .unwrap();
+    let mut params = RipsParams::new(2)
+        .with_threshold(2.0)
+        .with_modulus(3)
+        .with_threads(3);
+    let whole = rips_persistence_sparse(&matrix, &params).unwrap();
+    params.factorization = GraphFactorization::Force;
+    let factored = rips_persistence_sparse(&matrix, &params).unwrap();
+    assert_eq!(factored.bars, whole.bars);
+    let inf = f64::INFINITY;
+    let expected = [1.0, 1.0, 2.0, 2.0, inf, inf, inf].map(f64::to_bits);
+    let deaths: Vec<_> = factored
+        .in_dim(0)
+        .map(|bar| {
+            assert_eq!(bar.birth.to_bits(), 0.0f64.to_bits());
+            bar.death.to_bits()
+        })
+        .collect();
+    assert_eq!(deaths, expected);
 }
 
 #[test]

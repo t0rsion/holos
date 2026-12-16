@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -10,6 +9,7 @@ from pathlib import Path
 import numpy as np
 from ripser import ripser
 
+from .evidence import sha256
 from benchmarks.circular_neuroscience import (
     ARCHIVE_MD5,
     MEMBER,
@@ -95,8 +95,8 @@ def prepare(archive: Path, source: Path, directory: Path) -> GardnerInput:
         "cells": int(prepared["spikes"].shape[1]),
         "edges": edge_count,
         "longest_h1_intervals": longest,
-        "graph_sha256": _sha256(graph),
-        "cocycle_sha256": [_sha256(path) for path in cocycles],
+        "graph_sha256": sha256(graph),
+        "cocycle_sha256": [sha256(path) for path in cocycles],
     }
     (directory / "input.json").write_text(
         json.dumps(metadata, indent=2, sort_keys=True) + "\n", encoding="utf-8"
@@ -114,11 +114,3 @@ def _write_graph(distance: np.ndarray, path: Path) -> int:
                 lines.append(f"{u} {v} {value:.17g}")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return len(lines)
-
-
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1 << 20), b""):
-            digest.update(block)
-    return digest.hexdigest()

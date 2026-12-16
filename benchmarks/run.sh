@@ -14,12 +14,9 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
-ROOT="$(cd "$HERE/.." && pwd)"
-DATA="$HERE/data"
+source "$HERE/_common.sh"
 RESULTS="$HERE/results.txt"
 RESULTS_MD="$HERE/results.md"
-CARGO="${CARGO:-cargo}"
-RUSTC="${CARGO/#cargo/rustc}"
 
 SIZES=(200 500 1000 2000)
 COORD_DIM=3
@@ -44,123 +41,11 @@ EOF
     exit 1
 fi
 
-if [[ ! -r /proc/self/status ]]; then
-    echo "measure.py reads peak RSS from /proc (Linux only); no /proc here." >&2
-    exit 1
-fi
-
-sha256() {
-    (sha256sum "$1" 2>/dev/null || shasum -a 256 "$1") | awk '{print $1}'
-}
-
-# measure OUT CMD... : run CMD with stdout redirected to OUT, then print
-# "wall_s=<s> max_rss_kb=<kb>". OUT is a real file, never a pipe: a large
-# output deadlocks on a full pipe buffer. See measure.py.
-measure() {
-    local out="$1"
-    shift
-    python3 "$HERE/measure.py" "$out" "$@"
-}
-
-kb_to_mb() {
-    awk -v kb="$1" 'BEGIN { printf "%.1f", kb / 1024 }'
-}
-
-# Point cloud CSV -> ripser lower-distance format (condensed lower triangle,
-# row by row), so both tools read the exact same distance file.
-cloud_to_lower() {
-    python3 - "$1" <<'EOF'
-import math
-import sys
-
-pts = []
-with open(sys.argv[1]) as f:
-    for line in f:
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        pts.append([float(t) for t in line.replace(",", " ").split()])
-for i in range(1, len(pts)):
-    print(" ".join(repr(math.dist(pts[i], pts[j])) for j in range(i)))
-EOF
-}
-
-# Compare two ripser-format outputs as interval multisets per dimension, with
-# endpoints within TOLERANCE. Matching is greedy over sorted bars rather than
-# a positional zip: ripser prints f32-rounded values, so near-equal births
-# can sort in a different order than holos f64 output. A positional
-# comparison misaligns from there on. Prints yes/no.
-compare_diagrams() {
-    python3 - "$1" "$2" "$TOLERANCE" <<'EOF'
-import re
-import sys
-
-HEADER = re.compile(r"persistence intervals in dim (\d+):")
-INTERVAL = re.compile(r"\s*\[([^,\[\]]*),([^)\[\]]*)\)\s*$")
-
-
-def parse(path):
-    bars = {}
-    dim = None
-    with open(path) as f:
-        for line in f:
-            m = HEADER.match(line)
-            if m:
-                dim = int(m.group(1))
-                bars.setdefault(dim, [])
-                continue
-            m = INTERVAL.match(line)
-            if m and dim is not None:
-                death = m.group(2).strip()
-                bars[dim].append(
-                    (float(m.group(1)), float("inf") if death == "" else float(death))
-                )
-    return bars
-
-
-a, b = parse(sys.argv[1]), parse(sys.argv[2])
-tol = float(sys.argv[3])
-
-
-def close(x, y):
-    return x == y or abs(x - y) <= tol
-
-
-def bars_match(p, q):
-    return close(p[0], q[0]) and close(p[1], q[1])
-
-
-ok = True
-for dim in sorted(set(a) | set(b)):
-    u, v = sorted(a.get(dim, [])), sorted(b.get(dim, []))
-    if len(u) != len(v):
-        ok = False
-        break
-    unmatched = list(v)
-    for p in u:
-        for i, q in enumerate(unmatched):
-            if bars_match(p, q):
-                del unmatched[i]
-                break
-        else:
-            ok = False
-            break
-    if not ok or unmatched:
-        ok = False
-        break
-print("yes" if ok else "no")
-EOF
-}
+require_proc
 
 mkdir -p "$DATA"
 
-BUILD_CMD="$CARGO build --release -p holos-tda --manifest-path $ROOT/Cargo.toml"
-$BUILD_CMD
-HOLOS_BIN="$ROOT/target/release/holos"
-# Recorded output shows repo-relative and basename paths only. An absolute
-# path carries no provenance value and leaks the local machine layout.
-BUILD_CMD_DISPLAY="$CARGO build --release -p holos-tda"
-HOLOS_BIN_DISPLAY="target/release/holos"
+build_holos
 RIPSER_BIN_DISPLAY="$(basename "$RIPSER_BIN")"
 
 # [profile.release] flags from Cargo.toml, verbatim.

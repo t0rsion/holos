@@ -2,6 +2,8 @@
 //! the integer sum C(v_i, i+1). Enumerator state machines follow ripser's
 //! conventions exactly.
 
+use crate::field::index_limit;
+use crate::solver::validate_modulus;
 use crate::{Error, Result};
 
 pub struct BinomialTable {
@@ -10,24 +12,123 @@ pub struct BinomialTable {
     k_max: usize,
 }
 
+/// Return whether C(n, k) is at most `limit`, without overflow.
+///
+/// The running product after step i is C(n - k + i, i). It never decreases,
+/// so the loop stops at the first value above `limit`. Each product stays
+/// below 2^128 because the previous value is at most `limit` and the factor
+/// fits in 64 bits.
+fn binomial_at_most(n: usize, k: usize, limit: u64) -> bool {
+    if k > n {
+        return true;
+    }
+    let k = k.min(n - k);
+    let limit = u128::from(limit);
+    let mut c: u128 = 1;
+    for i in 1..=k {
+        c = c * (n - k + i) as u128 / i as u128;
+        if c > limit {
+            return false;
+        }
+    }
+    true
+}
+
+/// Every order through `k_max` needs to fit beside the coefficient.
+/// Row n peaks at its middle, even when C(n, k_max) is small.
+fn index_fits(n: usize, k_max: usize, limit: u64) -> bool {
+    binomial_at_most(n, k_max.min(n / 2), limit)
+}
+
+/// Return the largest `n` for which [`index_fits`] holds.
+///
+/// The predicate is monotone in `n` and holds at 0. A doubling search finds
+/// an upper bound, then bisection finds the largest passing `n`.
+fn max_points(k_max: usize, limit: u64) -> usize {
+    let mut lo: usize = 0;
+    let mut step = k_max.max(1);
+    let mut hi = loop {
+        let next = lo.saturating_add(step);
+        if !index_fits(next, k_max, limit) {
+            break next;
+        }
+        if next == usize::MAX {
+            return next;
+        }
+        lo = next;
+        step = step.saturating_mul(2);
+    };
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if index_fits(mid, k_max, limit) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+/// Return the most points whose simplex indices fit an engine entry.
+///
+/// The engine numbers simplices of every dimension through `max_dim + 1`.
+/// For n points, the largest count is C(n, min(`max_dim + 2`, floor(n / 2))).
+/// Over an odd prime the entry also holds the coefficient, which leaves fewer
+/// index bits than Z/2 has. For `max_dim` 2, Z/2 allows 145,056 points and
+/// Z/32749 allows 10,782.
+///
+/// The result bounds the index capacity only. It is not an estimate of
+/// memory or running time, and an input below the bound can still be too
+/// large to run.
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidInput`] if `modulus` is not a prime below 32768 or
+/// if `max_dim + 2` overflows `usize`.
+pub fn max_vertices(max_dim: usize, modulus: u32) -> Result<usize> {
+    validate_modulus(modulus)?;
+    let k_max = max_dim
+        .checked_add(2)
+        .ok_or_else(|| Error::InvalidInput(format!("max_dim {max_dim} is too large")))?;
+    Ok(max_points(k_max, index_limit(modulus)))
+}
+
 impl BinomialTable {
-    /// Build the table of C(i, j) for i <= n, j <= k_max. Returns an error
-    /// if any entry overflows u64. That bound limits the representable
-    /// simplex indices.
-    pub fn new(n: usize, k_max: usize) -> Result<Self> {
+    pub(crate) fn checked_len(n: usize, k_max: usize, modulus: u32) -> Result<usize> {
+        let limit = index_limit(modulus);
+        if !index_fits(n, k_max, limit) {
+            return Err(Error::IndexOverflow {
+                n,
+                dim: k_max.saturating_sub(2),
+                modulus,
+                max_vertices: max_points(k_max, limit),
+            });
+        }
+        n.checked_add(1)
+            .zip(k_max.checked_add(1))
+            .and_then(|(rows, cols)| rows.checked_mul(cols))
+            .ok_or_else(|| {
+                Error::InvalidInput(format!("binomial table for {n} points is too large"))
+            })
+    }
+
+    /// Build the table of C(i, j) for i <= n, j <= k_max.
+    ///
+    /// `modulus` selects the index limit of an engine entry. Pass 2 when the
+    /// caller packs no coefficient next to the index. Returns
+    /// [`Error::IndexOverflow`] before allocation if any table entry exceeds
+    /// that limit.
+    pub fn new(n: usize, k_max: usize, modulus: u32) -> Result<Self> {
+        let len = Self::checked_len(n, k_max, modulus)?;
         // The table is k-major: C(i, j) sits at j * (n + 1) + i. The
         // enumerators sweep i downward with j fixed, so that layout reads
         // one cache line per eight lookups whatever k_max is.
-        let mut table = vec![0u64; (n + 1) * (k_max + 1)];
+        let mut table = vec![0u64; len];
         for i in 0..=n {
             table[i] = 1;
             for j in 1..=k_max.min(i) {
-                let above = table[(j - 1) * (n + 1) + i - 1];
-                let left = table[j * (n + 1) + i - 1];
-                table[j * (n + 1) + i] = above.checked_add(left).ok_or(Error::IndexOverflow {
-                    n,
-                    dim: k_max.saturating_sub(2),
-                })?;
+                table[j * (n + 1) + i] =
+                    table[(j - 1) * (n + 1) + i - 1] + table[j * (n + 1) + i - 1];
             }
         }
         Ok(Self { table, n, k_max })
@@ -95,22 +196,19 @@ impl BinomialTable {
     /// Write the vertices of the simplex with the given index into `out`,
     /// ascending.
     pub fn unrank(&self, mut idx: u64, dim: usize, n: usize, out: &mut Vec<usize>) {
-        if dim == 1 {
-            let (lower, upper) = self.unrank_edge(idx, n);
-            out.clear();
-            out.push(lower);
-            out.push(upper);
+        out.resize(dim + 1, 0);
+        if dim == 0 {
+            out[0] = idx as usize;
             return;
         }
-        out.clear();
-        let mut upper = n - 1;
-        for k in (1..=dim + 1).rev() {
-            let v = self.max_vertex(idx, k, upper);
-            idx -= self.get(v, k);
-            upper = v.saturating_sub(1);
-            out.push(v);
+        let mut limit = n;
+        for (i, vertex) in out.iter_mut().enumerate().skip(2).rev() {
+            limit = self.max_vertex(idx, i + 1, limit - 1);
+            idx -= self.get(limit, i + 1);
+            *vertex = limit;
         }
-        out.reverse();
+        // The remaining index ranks an edge below every vertex already decoded.
+        (out[0], out[1]) = self.unrank_edge(idx, limit);
     }
 }
 
@@ -288,7 +386,7 @@ mod tests {
     #[test]
     fn rank_unrank_round_trip() {
         let n = 9;
-        let bt = BinomialTable::new(n, 5).unwrap();
+        let bt = BinomialTable::new(n, 5, 2).unwrap();
         for dim in 0..=3 {
             let mut seen = std::collections::HashSet::new();
             let mut buf = Vec::new();
@@ -306,7 +404,7 @@ mod tests {
     #[test]
     fn cofacets_match_direct_ranks_and_descend() {
         let n = 8;
-        let bt = BinomialTable::new(n, 5).unwrap();
+        let bt = BinomialTable::new(n, 5, 2).unwrap();
         for dim in 0..=2 {
             for verts in combinations(n, dim + 1) {
                 let idx = bt.rank(&verts);
@@ -332,7 +430,7 @@ mod tests {
     #[test]
     fn upper_cofacets_are_exactly_above_max_vertex() {
         let n = 8;
-        let bt = BinomialTable::new(n, 5).unwrap();
+        let bt = BinomialTable::new(n, 5, 2).unwrap();
         for dim in 0..=2 {
             for verts in combinations(n, dim + 1) {
                 let idx = bt.rank(&verts);
@@ -351,7 +449,7 @@ mod tests {
     #[test]
     fn facets_match_direct_ranks() {
         let n = 8;
-        let bt = BinomialTable::new(n, 5).unwrap();
+        let bt = BinomialTable::new(n, 5, 2).unwrap();
         for dim in 1..=3 {
             for verts in combinations(n, dim + 1) {
                 let idx = bt.rank(&verts);
@@ -378,7 +476,7 @@ mod tests {
         // Signed del o del = 0 over the integers: for every simplex, the
         // (dim-2)-faces each appear twice with opposite signs (-1)^{k1+k2}.
         let n = 9;
-        let bt = BinomialTable::new(n, 6).unwrap();
+        let bt = BinomialTable::new(n, 6, 2).unwrap();
         for dim in 2..=4 {
             for verts in combinations(n, dim + 1) {
                 let idx = bt.rank(&verts);
@@ -417,12 +515,29 @@ mod tests {
         out
     }
 
+    #[test]
+    fn the_remaining_edge_matches_the_full_search() {
+        let n = 1031;
+        let bt = BinomialTable::new(n, 6, 2).unwrap();
+        let mut vertices = Vec::new();
+        for dim in 0..6 {
+            let count = bt.get(n, dim + 1);
+            for v in dim + 1..=n {
+                let boundary = bt.get(v, dim + 1);
+                for idx in [boundary - 1, boundary.min(count - 1)] {
+                    bt.unrank(idx, dim, n, &mut vertices);
+                    assert_eq!(vertices, unrank_by_search(&bt, idx, dim, n));
+                }
+            }
+        }
+    }
+
     // Every edge index of every point count up to 128, against the search
     // and against the naive rank.
     #[test]
     fn unrank_edge_matches_the_search() {
         for n in 2..=128usize {
-            let bt = BinomialTable::new(n, 2).unwrap();
+            let bt = BinomialTable::new(n, 2, 2).unwrap();
             for idx in 0..bt.get(n, 2) {
                 let (lower, upper) = bt.unrank_edge(idx, n);
                 assert_eq!(
@@ -441,7 +556,7 @@ mod tests {
     #[ignore = "exhaustive: 4.5 million edge indices"]
     fn unrank_edge_matches_the_search_at_three_thousand_points() {
         let n = 3000usize;
-        let bt = BinomialTable::new(n, 2).unwrap();
+        let bt = BinomialTable::new(n, 2, 2).unwrap();
         let mut buf = Vec::new();
         for idx in 0..bt.get(n, 2) {
             bt.unrank(idx, 1, n, &mut buf);
@@ -457,7 +572,7 @@ mod tests {
             n in 2usize..100_000,
             pick in 0.0f64..1.0,
         ) {
-            let bt = BinomialTable::new(n, 2).unwrap();
+            let bt = BinomialTable::new(n, 2, 2).unwrap();
             let pairs = bt.get(n, 2);
             let idx = ((pairs as f64 * pick) as u64).min(pairs - 1);
             let (lower, upper) = bt.unrank_edge(idx, n);
@@ -469,7 +584,98 @@ mod tests {
 
     #[test]
     fn overflow_is_an_error() {
-        assert!(BinomialTable::new(100_000, 60).is_err());
-        assert!(BinomialTable::new(1000, 4).is_ok());
+        assert!(BinomialTable::new(100_000, 60, 2).is_err());
+        assert!(BinomialTable::new(1000, 4, 2).is_ok());
+    }
+
+    fn choose4(n: u128) -> u128 {
+        n * (n - 1) * (n - 2) * (n - 3) / 24
+    }
+
+    #[test]
+    fn h2_limits_match_the_index_bits() {
+        // Z/2 packs no coefficient. Z/3 reserves 2 bits and Z/32749
+        // reserves 15, so their index limits are 2^62 - 1 and 2^49 - 1.
+        for (modulus, limit, expected) in [
+            (2u32, u128::from(u64::MAX), 145_056usize),
+            (3, (1u128 << 62) - 1, 102_570),
+            (32749, (1u128 << 49) - 1, 10_782),
+        ] {
+            assert_eq!(max_vertices(2, modulus).unwrap(), expected);
+            assert!(choose4(expected as u128) <= limit);
+            assert!(choose4(expected as u128 + 1) > limit);
+        }
+    }
+
+    #[test]
+    fn one_point_past_the_limit_is_an_error() {
+        for (modulus, limit) in [(2u32, 145_056usize), (3, 102_570), (32749, 10_782)] {
+            assert!(BinomialTable::new(limit, 4, modulus).is_ok());
+            assert_eq!(
+                BinomialTable::new(limit + 1, 4, modulus).err(),
+                Some(Error::IndexOverflow {
+                    n: limit + 1,
+                    dim: 2,
+                    modulus,
+                    max_vertices: limit,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn huge_input_fails_before_allocation() {
+        let error = BinomialTable::new(1_000_000_000, 4, 2).err();
+        assert_eq!(
+            error,
+            Some(Error::IndexOverflow {
+                n: 1_000_000_000,
+                dim: 2,
+                modulus: 2,
+                max_vertices: 145_056,
+            })
+        );
+        assert!(BinomialTable::new(usize::MAX - 1, 4, 3).is_err());
+    }
+
+    #[test]
+    fn the_largest_intermediate_rank_must_fit_the_packed_entry() {
+        use crate::field::{Coeffs, Fp};
+
+        for (modulus, n) in [(2, 67), (3, 65), (32749, 52)] {
+            assert_eq!(max_vertices(58, modulus).unwrap(), n);
+            let table = BinomialTable::new(n, 60, modulus).unwrap();
+            let vertices: Vec<_> = (n - n / 2..n).collect();
+            let rank = table.rank(&vertices);
+            assert_eq!(rank, naive_binomial(n, n / 2) - 1);
+            if modulus != 2 {
+                let field = Fp::new(u64::from(modulus));
+                assert_eq!(field.index(field.pack(1.0, rank, 1)), rank);
+            }
+            assert!(matches!(
+                BinomialTable::checked_len(n + 1, 60, modulus),
+                Err(Error::IndexOverflow { max_vertices, .. }) if max_vertices == n
+            ));
+        }
+    }
+
+    #[test]
+    fn capacity_shrinks_with_dimension_and_modulus() {
+        let mut previous = usize::MAX;
+        for max_dim in 0..8 {
+            let capacity = max_vertices(max_dim, 2).unwrap();
+            assert!(capacity < previous);
+            assert!(max_vertices(max_dim, 32749).unwrap() < capacity);
+            previous = capacity;
+        }
+    }
+
+    #[test]
+    fn invalid_arguments_are_input_errors() {
+        assert!(matches!(max_vertices(2, 4), Err(Error::InvalidInput(_))));
+        assert!(matches!(
+            max_vertices(usize::MAX, 2),
+            Err(Error::InvalidInput(_))
+        ));
     }
 }

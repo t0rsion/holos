@@ -49,7 +49,7 @@ fn watch_head(manifest: &str) {
     };
     if let Ok(text) = std::fs::read_to_string(&head) {
         if let Some(r) = text.trim().strip_prefix("ref: ") {
-            if let Some(reference) = git_file(manifest, r) {
+            if let Some(reference) = git_ref_watch(manifest, r) {
                 println!("cargo:rerun-if-changed={reference}");
             }
         }
@@ -58,6 +58,16 @@ fn watch_head(manifest: &str) {
     if let Some(packed) = git_file(manifest, "packed-refs") {
         println!("cargo:rerun-if-changed={packed}");
     }
+}
+
+/// The path to watch for a branch ref. A packed ref has no loose file until
+/// the next commit writes one, so watch the nearest existing directory above
+/// it; cargo scans a watched directory for any change.
+fn git_ref_watch(manifest: &str, name: &str) -> Option<String> {
+    let path = git_run(manifest, &["rev-parse", "--git-path", name])?;
+    let path = Path::new(manifest).join(path);
+    let existing = path.ancestors().find(|p| p.exists())?;
+    Some(existing.to_str()?.to_string())
 }
 
 /// Locate a file in the git directory. `rev-parse --git-path` resolves it

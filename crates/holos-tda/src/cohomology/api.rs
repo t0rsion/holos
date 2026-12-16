@@ -1,12 +1,12 @@
+use crate::linear::{SparseVector, affine_solution, full_relation, row_rank, rref};
 use crate::{Error, Result, SparseDistanceMatrix};
 
 use super::algebra::{
-    affine_solution, basis_positions, checked_coordinate_vector, combine_relation_new,
-    continuation_result, coordinates_in_basis, full_relation, relation_terms, restricted_rows,
-    rref,
+    basis_positions, checked_coordinate_vector, combine_relation_new, continuation_result,
+    coordinates_in_basis, relation_terms, restricted_rows,
 };
 use super::complex::{ActiveComplex, space_from_complex, validate};
-use super::digest::{active_graph_digest, common_graph_digest};
+use super::digest::active_graph_digest;
 use super::methods::checked_relation_row;
 use super::model::*;
 
@@ -19,11 +19,12 @@ pub fn cohomology_continuation(
 ) -> Result<CohomologyContinuation> {
     let relation_rows = validate_continuation_relation(old, new, relation)?;
     let selected = selected_class(old, old_coordinates)?;
-    let equations = continuation_equations(&relation_rows, old.rank());
-    let right = continuation_right(&selected, old.rank());
-    let Some((particular, kernel)) =
-        affine_solution(&equations, &right, relation_rows.len(), old.modulus as u64)
-    else {
+    let Some((particular, kernel)) = affine_solution(
+        &relation_rows,
+        &selected,
+        old.rank(),
+        u64::from(old.modulus),
+    ) else {
         return Ok(continuation_result(
             old,
             new,
@@ -46,24 +47,19 @@ fn validate_continuation_relation(
     new: &CohomologySpace,
     relation: &CohomologyRelation,
 ) -> Result<Vec<SparseVector>> {
-    validate_continuation_space_compatibility(old, new)?;
+    validate_space_pair(old, new, "cohomology continuation spaces are incompatible")?;
     validate_continuation_header(old, new, relation)?;
     validate_continuation_ranks(relation)?;
     validate_continuation_basis(old, new, relation)
 }
 
-fn validate_continuation_space_compatibility(
-    old: &CohomologySpace,
-    new: &CohomologySpace,
-) -> Result<()> {
+fn validate_space_pair(old: &CohomologySpace, new: &CohomologySpace, message: &str) -> Result<()> {
     if old.vertex_count != new.vertex_count
         || old.dimension != new.dimension
         || old.scale.to_bits() != new.scale.to_bits()
         || old.modulus != new.modulus
     {
-        return Err(Error::InvalidInput(
-            "cohomology continuation spaces are incompatible".into(),
-        ));
+        return Err(Error::InvalidInput(message.into()));
     }
     Ok(())
 }
@@ -127,9 +123,27 @@ fn validate_continuation_basis(
     relation: &CohomologyRelation,
 ) -> Result<Vec<SparseVector>> {
     let rows = continuation_rows(old, new, relation)?;
-    if rref(rows.clone(), old.modulus as u64).len() != relation.relation_rank {
+    // Each row ends at its own free coordinate. The greatest such
+    // coordinate in a nonzero combination cannot cancel.
+    let mut previous = None;
+    let mut old_kernel = 0;
+    for row in &rows {
+        let Some((&last, &1)) = row.0.last_key_value() else {
+            return Err(Error::InvalidInput(
+                "cohomology relation row lacks a unit free coordinate".into(),
+            ));
+        };
+        if previous.is_some_and(|key| key >= last) {
+            return Err(Error::InvalidInput(
+                "cohomology relation free coordinates are out of order".into(),
+            ));
+        }
+        old_kernel += usize::from(last < old.rank());
+        previous = Some(last);
+    }
+    if old_kernel != relation.old_kernel_rank {
         return Err(Error::InvalidInput(
-            "cohomology continuation relation basis is not independent".into(),
+            "cohomology relation basis disagrees with the old kernel rank".into(),
         ));
     }
     Ok(rows)
@@ -193,22 +207,6 @@ fn continuation_rows(
         .collect()
 }
 
-fn continuation_equations(relation_rows: &[SparseVector], old_rank: usize) -> Vec<SparseVector> {
-    let mut equations = vec![SparseVector::default(); old_rank];
-    for (variable, row) in relation_rows.iter().enumerate() {
-        for (&position, &coefficient) in row.0.range(..old_rank) {
-            equations[position].insert(variable, coefficient);
-        }
-    }
-    equations
-}
-
-fn continuation_right(selected: &SparseVector, old_rank: usize) -> Vec<u32> {
-    (0..old_rank)
-        .map(|position| selected.0.get(&position).copied().unwrap_or(0))
-        .collect()
-}
-
 fn continuation_ambiguity(
     old: &CohomologySpace,
     kernel: &[SparseVector],
@@ -250,9 +248,8 @@ pub fn cohomology_space(
     let active_edges = graph
         .edges()
         .filter(|&(_, _, value)| value <= scale)
-        .map(|(u, v, _)| (u, v))
-        .collect::<Vec<_>>();
-    let complex = ActiveComplex::build(graph.len(), dimension, &active_edges, limits)?;
+        .map(|(u, v, _)| (u, v));
+    let complex = ActiveComplex::build(graph.len(), dimension, active_edges, limits)?;
     space_from_complex(
         complex,
         graph.len(),
@@ -278,36 +275,31 @@ pub fn cohomology_relation(
 ) -> Result<CohomologyRelation> {
     old.require_graph(old_graph)?;
     new.require_graph(new_graph)?;
-    if old.vertex_count != new.vertex_count
-        || old.dimension != new.dimension
-        || old.modulus != new.modulus
-        || old.scale.to_bits() != new.scale.to_bits()
-    {
-        return Err(Error::InvalidInput(
-            "cohomology relation requires one vertex set, dimension, scale, and field".into(),
-        ));
-    }
-    let common_edges = old_graph
-        .edges()
-        .filter(|&(u, v, value)| value <= old.scale && new_graph.get(u, v) <= old.scale)
-        .map(|(u, v, _)| (u, v))
-        .collect::<Vec<_>>();
-    let common = ActiveComplex::build(old.vertex_count, old.dimension, &common_edges, limits)?;
-    let common = space_from_complex(
-        common,
+    validate_space_pair(
+        old,
+        new,
+        "cohomology relation requires one vertex set, dimension, scale, and field",
+    )?;
+    validate(
         old.vertex_count,
         old.dimension,
         old.scale,
         old.modulus,
-        common_graph_digest(old_graph, new_graph, old.scale),
         limits,
     )?;
-    let old_rows = restricted_rows(old, &common);
-    let new_rows = restricted_rows(new, &common);
+    let common_edges = old_graph
+        .edges()
+        .filter(|&(u, v, value)| value <= old.scale && new_graph.get(u, v) <= old.scale)
+        .map(|(u, v, _)| (u, v));
+    let common = ActiveComplex::build(old.vertex_count, old.dimension, common_edges, limits)?;
     let modulus = old.modulus as u64;
-    let old_image_rank = rref(old_rows.clone(), modulus).len();
-    let new_image_rank = rref(new_rows.clone(), modulus).len();
-    let relations = full_relation(&old_rows, &new_rows, common.simplices.len(), modulus);
+    let (simplices, coboundaries) =
+        common.restriction_data(old.dimension, modulus, limits.max_boundary_terms)?;
+    let old_rows = restricted_rows(old, simplices, &coboundaries);
+    let new_rows = restricted_rows(new, simplices, &coboundaries);
+    let relations = full_relation(&old_rows, &new_rows, modulus);
+    let old_image_rank = row_rank(old_rows, modulus);
+    let new_image_rank = row_rank(new_rows, modulus);
     let basis = relations
         .into_iter()
         .map(
@@ -344,6 +336,42 @@ pub fn cohomology_restriction(
     target_graph: &SparseDistanceMatrix,
     target: &CohomologySpace,
 ) -> Result<CohomologyRestriction> {
+    let coordinates = restriction_columns(source_graph, source, target_graph, target)?;
+    let modulus = u64::from(source.modulus);
+    let columns = source
+        .basis
+        .iter()
+        .zip(&coordinates)
+        .map(|(class, coordinates)| CohomologyMapColumn {
+            source: class.id,
+            image: coordinates
+                .0
+                .iter()
+                .map(|(&position, &coefficient)| CohomologyMapTerm {
+                    class: target.basis[position].id,
+                    coefficient,
+                })
+                .collect(),
+        })
+        .collect();
+    let rank = row_rank(coordinates, modulus);
+    Ok(CohomologyRestriction {
+        source_space: source.id,
+        target_space: target.id,
+        dimension: source.dimension,
+        scale: source.scale,
+        modulus: source.modulus,
+        rank,
+        columns,
+    })
+}
+
+pub(crate) fn restriction_columns(
+    source_graph: &SparseDistanceMatrix,
+    source: &CohomologySpace,
+    target_graph: &SparseDistanceMatrix,
+    target: &CohomologySpace,
+) -> Result<Vec<SparseVector>> {
     source.require_graph(source_graph)?;
     target.require_graph(target_graph)?;
     if source.vertex_count != target.vertex_count
@@ -364,35 +392,9 @@ pub fn cohomology_restriction(
         ));
     }
     let modulus = source.modulus as u64;
-    let images = restricted_rows(source, target);
-    let coordinates = images
+    let images = restricted_rows(source, &target.simplices, &target.coboundaries);
+    images
         .iter()
         .map(|image| coordinates_in_basis(image, &target.basis_vectors, modulus))
-        .collect::<Result<Vec<_>>>()?;
-    let rank = rref(coordinates.clone(), modulus).len();
-    let columns = source
-        .basis
-        .iter()
-        .zip(coordinates)
-        .map(|(class, coordinates)| CohomologyMapColumn {
-            source: class.id,
-            image: coordinates
-                .0
-                .into_iter()
-                .map(|(position, coefficient)| CohomologyMapTerm {
-                    class: target.basis[position].id,
-                    coefficient,
-                })
-                .collect(),
-        })
-        .collect();
-    Ok(CohomologyRestriction {
-        source_space: source.id,
-        target_space: target.id,
-        dimension: source.dimension,
-        scale: source.scale,
-        modulus: source.modulus,
-        rank,
-        columns,
-    })
+        .collect()
 }

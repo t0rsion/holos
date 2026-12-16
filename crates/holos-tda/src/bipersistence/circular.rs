@@ -119,24 +119,20 @@ impl BipersistenceModule {
         extension: &super::ClassExtension,
         params: CircularCoordinateParams,
     ) -> Result<CircularCoordinateFamilyStatus> {
-        let position = self.node_index(extension.grade);
+        let graph = self.h1_graph(extension.grade)?;
         let coordinates = extension
             .class
             .iter()
             .map(|term| (term.basis_index, term.coefficient))
             .collect::<Vec<_>>();
-        let rows = self.spaces[position]
+        let rows = self
+            .cohomology_space(extension.grade)?
             .cocycle_from_coordinates(&coordinates)?
             .into_iter()
             .map(|term| (term.simplex[0], term.simplex[1], term.coefficient))
             .collect::<Vec<_>>();
-        let cocycle =
-            crate::cocycle_from_ripser_terms(&self.graphs[position], self.modulus(), 0.0, &rows)?;
-        let status = match circular_coordinate_with_failure_stage(
-            &self.graphs[position],
-            &cocycle,
-            params,
-        ) {
+        let cocycle = crate::cocycle_from_ripser_terms(graph, self.modulus(), 0.0, &rows)?;
+        let status = match circular_coordinate_with_failure_stage(graph, &cocycle, params) {
             Ok(coordinate) => CircularCoordinateFamilyStatus::Success(Box::new(coordinate)),
             Err(CircularCoordinateFailure::Lift(_)) => CircularCoordinateFamilyStatus::LiftFailed,
             Err(CircularCoordinateFailure::Solve(_)) => CircularCoordinateFamilyStatus::SolveFailed,

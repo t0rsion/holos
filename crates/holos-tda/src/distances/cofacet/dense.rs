@@ -3,10 +3,12 @@ use std::ops::ControlFlow;
 use crate::combinadic::BinomialTable;
 use crate::simplex::Simplex;
 
-use super::{Cofacet, Distances};
+use super::{Cofacet, Distances, walk_cofacets};
 use crate::distances::DistanceMatrix;
 
 impl Distances for DistanceMatrix {
+    const DENSE: bool = true;
+
     fn len(&self) -> usize {
         self.n
     }
@@ -20,11 +22,8 @@ impl Distances for DistanceMatrix {
     }
 
     fn for_each_edge(&self, mut f: impl FnMut(usize, usize, f64)) {
-        for i in 1..self.n {
-            for j in 0..i {
-                f(i, j, DistanceMatrix::get(self, i, j));
-            }
-        }
+        self.lower_edges()
+            .for_each(|(i, j, distance)| f(i, j, distance));
     }
 
     /// The dense walk. The diameter fold reads the storage form directly.
@@ -48,7 +47,8 @@ impl Distances for DistanceMatrix {
         let data = &self.data;
         let n = self.n;
         let square = self.square;
-        self.walk_cofacets(bt, simplex, dim, upper_only, f, |added| {
+        let iter = crate::combinadic::CofacetIter::new(bt, simplex.index, dim, self.n);
+        walk_cofacets(iter, upper_only, f, |added| {
             let mut d = simplex.diameter;
             // The square form reads each simplex vertex's own row, which the
             // descending candidates walk backward, one contiguous run at a
@@ -71,59 +71,5 @@ impl Distances for DistanceMatrix {
             }
             Some(d)
         })
-    }
-}
-
-impl DistanceMatrix {
-    /// The cofacet walk both storage forms share. `cofacet_diameter` folds
-    /// one candidate's diameter and returns `None` for a candidate the
-    /// caller's bound drops.
-    #[inline]
-    fn walk_cofacets<T, F, D>(
-        &self,
-        bt: &BinomialTable,
-        simplex: Simplex,
-        dim: usize,
-        upper_only: bool,
-        mut f: F,
-        cofacet_diameter: D,
-    ) -> Option<T>
-    where
-        F: FnMut(Cofacet) -> ControlFlow<T>,
-        D: Fn(usize) -> Option<f64>,
-    {
-        let mut iter = crate::combinadic::CofacetIter::new(bt, simplex.index, dim, self.n);
-        if upper_only {
-            while let Some((index, vertex)) = iter.next_upper() {
-                let Some(diameter) = cofacet_diameter(vertex) else {
-                    continue;
-                };
-                let cofacet = Cofacet {
-                    index,
-                    k: 0,
-                    vertex,
-                    diameter,
-                };
-                if let ControlFlow::Break(t) = f(cofacet) {
-                    return Some(t);
-                }
-            }
-        } else {
-            while let Some((index, vertex, k)) = iter.next_all() {
-                let Some(diameter) = cofacet_diameter(vertex) else {
-                    continue;
-                };
-                let cofacet = Cofacet {
-                    index,
-                    k,
-                    vertex,
-                    diameter,
-                };
-                if let ControlFlow::Break(t) = f(cofacet) {
-                    return Some(t);
-                }
-            }
-        }
-        None
     }
 }

@@ -1,88 +1,58 @@
-use sha2::{Digest, Sha256};
-
 use crate::cohomology::{Edge, MapTerm};
-use crate::{MODULUS_LIMIT, ProofError, ProofLimits, Reader, is_prime};
+use crate::{MODULUS_LIMIT, ProofError, Reader, is_prime};
 
 use super::model::{
-    CircularProofLimits, Claim, ClaimHeader, ContinuationClaim, CoordinateCounts,
-    CoordinateIdentity, F64_BITS_CODEC, MAGIC, StateClaim, VERSION,
-    VerifiedCircularContinuationKind,
+    CircularProofLimits, Claim, ContinuationClaim, CoordinateClaim, CoordinateCounts,
+    CoordinateIdentity, GraphClaim, MAGIC, VERSION, VerifiedCircularContinuationKind,
 };
 
 pub(super) fn decode_claim(bytes: &[u8], limits: CircularProofLimits) -> Result<Claim, ProofError> {
-    verify_digest(bytes, limits.proof)?;
-    let payload = &bytes[..bytes.len() - 32];
-    let mut reader = Reader::new(payload);
-    let header = decode_header(&mut reader, limits)?;
-    let state_count = decode_state_count(&mut reader, limits)?;
-    let mut totals = DecodeTotals::default();
-    let states = decode_states(
-        &mut reader,
-        state_count,
-        header.modulus,
-        limits,
-        &mut totals,
+    let (mut reader, _) = Reader::from_envelope(
+        bytes,
+        limits.proof.max_bytes,
+        b"holos-circular-coordinate-v1",
+        "circular artifact exceeds its byte limit or is truncated",
+        "circular artifact digest differs from its content",
     )?;
-    let continuation =
-        decode_continuation_presence(&mut reader, header.modulus, limits, &mut totals)?;
-    if reader.remaining() != 0 {
-        return Err(ProofError::new(
-            "circular-coordinate artifact has trailing payload bytes",
-        ));
+    reader.require_header(MAGIC, VERSION, "unsupported circular-coordinate artifact")?;
+    let (modulus, scale, tolerance) = decode_parameters(&mut reader, limits.max_tolerance)?;
+    let mut totals = DecodeTotals::default();
+    let count = reader.bounded_usize("circular state count", limits.proof.max_snapshots.min(2))?;
+    if count == 0 {
+        return Err(ProofError::new("circular artifact has no state"));
     }
-    if (state_count == 2) != continuation.is_some() {
-        return Err(ProofError::new(
-            "circular continuation does not match the state count",
-        ));
-    }
+    let (graph, coordinate) = decode_state(&mut reader, modulus, limits, &mut totals)?;
+    let coordinate =
+        coordinate.ok_or_else(|| ProofError::new("the first circular state has no coordinate"))?;
+    let continuation = decode_continuation(&mut reader, count, modulus, limits, &mut totals)?;
+    reader.finish("circular-coordinate artifact has trailing payload bytes")?;
     Ok(Claim {
-        modulus: header.modulus,
-        scale: header.scale,
-        tolerance: header.tolerance,
-        states,
+        modulus,
+        scale,
+        tolerance,
+        graph,
+        coordinate,
         continuation,
     })
 }
 
-fn decode_header(
+fn decode_parameters(
     reader: &mut Reader<'_>,
-    limits: CircularProofLimits,
-) -> Result<ClaimHeader, ProofError> {
-    decode_prefix(reader)?;
+    max_tolerance: f64,
+) -> Result<(u32, f64, f64), ProofError> {
     let modulus = reader.u32()?;
     let scale = f64::from_bits(reader.u64()?);
     let tolerance = f64::from_bits(reader.u64()?);
-    validate_modulus(modulus)?;
-    validate_scale(scale)?;
-    validate_tolerance(tolerance, limits.max_tolerance)?;
-    Ok(ClaimHeader {
-        modulus,
-        scale,
-        tolerance,
-    })
-}
-
-fn decode_prefix(reader: &mut Reader<'_>) -> Result<(), ProofError> {
-    if reader.take(8)? != MAGIC || reader.u16()? != VERSION || reader.u8()? != F64_BITS_CODEC {
-        return Err(ProofError::new("unsupported circular-coordinate artifact"));
-    }
-    Ok(())
-}
-
-fn validate_modulus(modulus: u32) -> Result<(), ProofError> {
     if !is_prime(u64::from(modulus)) || u64::from(modulus) >= MODULUS_LIMIT {
         return Err(ProofError::new(
             "circular-coordinate modulus is not a supported prime",
         ));
     }
-    Ok(())
-}
-
-fn validate_scale(scale: f64) -> Result<(), ProofError> {
     if !scale.is_finite() || scale < 0.0 {
         return Err(ProofError::new("circular-coordinate scale is invalid"));
     }
-    Ok(())
+    validate_tolerance(tolerance, max_tolerance)?;
+    Ok((modulus, scale, tolerance))
 }
 
 fn validate_tolerance(tolerance: f64, maximum: f64) -> Result<(), ProofError> {
@@ -94,35 +64,10 @@ fn validate_tolerance(tolerance: f64, maximum: f64) -> Result<(), ProofError> {
     Ok(())
 }
 
-fn decode_state_count(
-    reader: &mut Reader<'_>,
-    limits: CircularProofLimits,
-) -> Result<usize, ProofError> {
-    let count = reader.bounded_usize("circular state count", limits.proof.max_snapshots.min(2))?;
-    if count == 0 {
-        return Err(ProofError::new("circular artifact has no state"));
-    }
-    Ok(count)
-}
-
 #[derive(Default)]
 struct DecodeTotals {
     edges: usize,
     terms: usize,
-}
-
-fn decode_states(
-    reader: &mut Reader<'_>,
-    count: usize,
-    modulus: u32,
-    limits: CircularProofLimits,
-    totals: &mut DecodeTotals,
-) -> Result<Vec<StateClaim>, ProofError> {
-    let mut states = Vec::with_capacity(count);
-    for _ in 0..count {
-        states.push(decode_state(reader, modulus, limits, totals)?);
-    }
-    Ok(states)
 }
 
 fn decode_state(
@@ -130,18 +75,20 @@ fn decode_state(
     modulus: u32,
     limits: CircularProofLimits,
     totals: &mut DecodeTotals,
-) -> Result<StateClaim, ProofError> {
+) -> Result<(GraphClaim, Option<CoordinateClaim>), ProofError> {
     let vertex_count = reader.bounded_usize("circular vertex count", limits.proof.max_vertices)?;
     if vertex_count == 0 {
         return Err(ProofError::new("circular state has no vertex"));
     }
     let edges = decode_state_edges(reader, vertex_count, limits, totals)?;
     let coordinate = decode_state_coordinate(reader, vertex_count, modulus, limits, totals)?;
-    Ok(StateClaim {
-        vertex_count,
-        edges,
+    Ok((
+        GraphClaim {
+            vertex_count,
+            edges,
+        },
         coordinate,
-    })
+    ))
 }
 
 fn decode_state_edges(
@@ -152,6 +99,7 @@ fn decode_state_edges(
 ) -> Result<Vec<Edge>, ProofError> {
     let edge_count = reader.bounded_usize("circular edge count", limits.proof.max_edges)?;
     add_edges(totals, edge_count, limits.proof.max_edges)?;
+    reader.require_bytes(edge_count, 16, "circular edges")?;
     let mut edges = Vec::with_capacity(edge_count);
     for _ in 0..edge_count {
         edges.push(Edge {
@@ -180,7 +128,7 @@ fn decode_state_coordinate(
     modulus: u32,
     limits: CircularProofLimits,
     totals: &mut DecodeTotals,
-) -> Result<Option<super::model::CoordinateClaim>, ProofError> {
+) -> Result<Option<CoordinateClaim>, ProofError> {
     match reader.u8()? {
         0 => Ok(None),
         1 => decode_coordinate(reader, vertex_count, modulus, limits, totals).map(Some),
@@ -194,7 +142,7 @@ fn decode_coordinate(
     modulus: u32,
     limits: CircularProofLimits,
     totals: &mut DecodeTotals,
-) -> Result<super::model::CoordinateClaim, ProofError> {
+) -> Result<CoordinateClaim, ProofError> {
     let identity = decode_coordinate_identity(reader, modulus)?;
     let counts = decode_coordinate_counts(reader, vertex_count, limits, totals)?;
     let source = decode_source_terms(reader, vertex_count, modulus, counts.source_count)?;
@@ -209,7 +157,7 @@ fn decode_coordinate(
         return Err(ProofError::new("circular class is zero"));
     }
     let potential = decode_potential(reader, counts.potential_count)?;
-    Ok(super::model::CoordinateClaim {
+    Ok(CoordinateClaim {
         space: identity.space,
         field_multiplier: identity.field_multiplier,
         divisibility: identity.divisibility,
@@ -224,8 +172,7 @@ fn decode_coordinate_identity(
     reader: &mut Reader<'_>,
     modulus: u32,
 ) -> Result<CoordinateIdentity, ProofError> {
-    let mut space = [0u8; 32];
-    space.copy_from_slice(reader.take(32)?);
+    let space = reader.array32()?;
     let field_multiplier = reader.u32()?;
     let divisibility = reader.u64()?;
     if field_multiplier == 0 || field_multiplier >= modulus || divisibility == 0 {
@@ -272,6 +219,7 @@ fn decode_source_terms(
     modulus: u32,
     count: usize,
 ) -> Result<Vec<(Edge, u32)>, ProofError> {
+    reader.require_bytes(count, 20, "circular source terms")?;
     let mut source = Vec::with_capacity(count);
     for _ in 0..count {
         let edge = decode_term_edge(reader, vertex_count)?;
@@ -291,6 +239,7 @@ fn decode_integral_terms(
     maximum_coefficient: u64,
     count: usize,
 ) -> Result<Vec<(Edge, i64)>, ProofError> {
+    reader.require_bytes(count, 24, "circular integral terms")?;
     let mut integral = Vec::with_capacity(count);
     for _ in 0..count {
         let edge = decode_term_edge(reader, vertex_count)?;
@@ -308,6 +257,7 @@ fn decode_integral_terms(
 }
 
 fn decode_potential(reader: &mut Reader<'_>, count: usize) -> Result<Vec<f64>, ProofError> {
+    reader.require_bytes(count, 8, "circular potential values")?;
     let mut potential = Vec::with_capacity(count);
     for _ in 0..count {
         let value = f64::from_bits(reader.u64()?);
@@ -326,35 +276,41 @@ fn decode_term_edge(reader: &mut Reader<'_>, vertex_count: usize) -> Result<Edge
     })
 }
 
-fn decode_continuation_presence(
+fn decode_continuation(
     reader: &mut Reader<'_>,
+    count: usize,
     modulus: u32,
     limits: CircularProofLimits,
     totals: &mut DecodeTotals,
 ) -> Result<Option<ContinuationClaim>, ProofError> {
-    match reader.u8()? {
-        0 => Ok(None),
-        1 => decode_continuation(reader, modulus, limits.proof.max_terms, totals).map(Some),
-        _ => Err(ProofError::new(
-            "circular continuation presence flag is invalid",
-        )),
-    }
-}
-
-fn decode_continuation(
-    reader: &mut Reader<'_>,
-    modulus: u32,
-    term_limit: usize,
-    totals: &mut DecodeTotals,
-) -> Result<ContinuationClaim, ProofError> {
+    let second = (count == 2)
+        .then(|| decode_state(reader, modulus, limits, totals))
+        .transpose()?;
+    let (graph, coordinate) = match (reader.u8()?, second) {
+        (0, None) => return Ok(None),
+        (1, Some(state)) => state,
+        (0 | 1, _) => {
+            return Err(ProofError::new(
+                "circular continuation does not match the state count",
+            ));
+        }
+        _ => {
+            return Err(ProofError::new(
+                "circular continuation presence flag is invalid",
+            ));
+        }
+    };
+    let term_limit = limits.proof.max_terms;
     let kind = decode_continuation_kind(reader)?;
     let target = decode_class_terms(reader, modulus, term_limit, totals)?;
     let ambiguity = decode_ambiguity(reader, modulus, term_limit, totals)?;
-    Ok(ContinuationClaim {
+    Ok(Some(ContinuationClaim {
+        graph,
+        coordinate,
         kind,
         target,
         ambiguity,
-    })
+    }))
 }
 
 fn decode_continuation_kind(
@@ -376,6 +332,7 @@ fn decode_ambiguity(
     totals: &mut DecodeTotals,
 ) -> Result<Vec<Vec<MapTerm>>, ProofError> {
     let row_count = reader.bounded_usize("circular ambiguity row count", term_limit)?;
+    reader.require_bytes(row_count, 8, "circular ambiguity rows")?;
     let mut ambiguity = Vec::with_capacity(row_count);
     for _ in 0..row_count {
         ambiguity.push(decode_class_terms(reader, modulus, term_limit, totals)?);
@@ -391,6 +348,7 @@ fn decode_class_terms(
 ) -> Result<Vec<MapTerm>, ProofError> {
     let count = reader.bounded_usize("circular class term count", term_limit)?;
     add_terms(totals, count, term_limit)?;
+    reader.require_bytes(count, 12, "circular class terms")?;
     let mut terms = Vec::with_capacity(count);
     for _ in 0..count {
         let target = reader.bounded_usize("circular class basis index", term_limit)?;
@@ -448,21 +406,44 @@ fn check_integral_terms(terms: &[(Edge, i64)]) -> Result<(), ProofError> {
     Ok(())
 }
 
-fn verify_digest(bytes: &[u8], limits: ProofLimits) -> Result<(), ProofError> {
-    if bytes.len() > limits.max_bytes || bytes.len() < 32 {
-        return Err(ProofError::new(
-            "circular artifact exceeds its byte limit or is truncated",
-        ));
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_collection_must_fit_the_remaining_bytes() {
+        let mut totals = DecodeTotals::default();
+        let counts = 2u64.to_be_bytes();
+        let limits = CircularProofLimits::default();
+        for (error, width) in [
+            (
+                decode_state_edges(&mut Reader::new(&counts), 3, limits, &mut totals).unwrap_err(),
+                16,
+            ),
+            (
+                decode_source_terms(&mut Reader::new(&[]), 3, 5, 2).unwrap_err(),
+                20,
+            ),
+            (
+                decode_integral_terms(&mut Reader::new(&[]), 3, 5, 2).unwrap_err(),
+                24,
+            ),
+            (decode_potential(&mut Reader::new(&[]), 2).unwrap_err(), 8),
+            (
+                decode_ambiguity(&mut Reader::new(&counts), 5, 10, &mut totals).unwrap_err(),
+                8,
+            ),
+            (
+                decode_class_terms(&mut Reader::new(&counts), 5, 10, &mut totals).unwrap_err(),
+                12,
+            ),
+        ] {
+            assert!(
+                error
+                    .message()
+                    .contains(&format!("at least {} bytes", 2 * width)),
+                "{error}"
+            );
+        }
     }
-    let payload_len = bytes.len() - 32;
-    let mut hash = Sha256::new();
-    hash.update(b"holos-circular-coordinate-v1");
-    hash.update(&bytes[..payload_len]);
-    let expected: [u8; 32] = hash.finalize().into();
-    if bytes[payload_len..] != expected {
-        return Err(ProofError::new(
-            "circular artifact digest differs from its content",
-        ));
-    }
-    Ok(())
 }

@@ -1,8 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::linear::{Vector, rref};
 use crate::{ProofError, ProofLimits};
-
-use super::linear::{Vector, rref};
 
 pub(super) fn adjacency(vertex_count: usize, edges: &[super::Edge]) -> Vec<BTreeSet<usize>> {
     let mut adjacency = vec![BTreeSet::new(); vertex_count];
@@ -19,6 +18,12 @@ pub(super) fn flag_dimensions(
     adjacency: &[BTreeSet<usize>],
     limits: ProofLimits,
 ) -> Result<Vec<Vec<Vec<usize>>>, ProofError> {
+    let mut incidences = Incidences {
+        dimension,
+        count: 0,
+        maximum: limits.max_terms,
+    };
+    incidences.add(0, vertex_count)?;
     let vertices = (0..vertex_count)
         .map(|vertex| vec![vertex])
         .collect::<Vec<Vec<usize>>>();
@@ -29,6 +34,7 @@ pub(super) fn flag_dimensions(
             &dimensions[current - 1],
             adjacency,
             simplex_limit(current, limits),
+            &mut incidences,
         )?;
         dimensions.push(next);
     }
@@ -40,6 +46,7 @@ fn flag_cofacets(
     simplices: &[Vec<usize>],
     adjacency: &[BTreeSet<usize>],
     maximum: usize,
+    incidences: &mut Incidences,
 ) -> Result<Vec<Vec<usize>>, ProofError> {
     let mut next = Vec::new();
     for simplex in simplices {
@@ -51,14 +58,15 @@ fn flag_cofacets(
                 .iter()
                 .all(|member| adjacency[*member].contains(&vertex))
             {
+                if next.len() == maximum {
+                    return Err(ProofError::new(format!(
+                        "dimension {dimension} cohomology simplex count exceeds {maximum}"
+                    )));
+                }
+                incidences.add(dimension, 1)?;
                 let mut cofacet = simplex.clone();
                 cofacet.push(vertex);
                 next.push(cofacet);
-                if next.len() > maximum {
-                    return Err(ProofError::new(format!(
-                        "dimension {dimension} zigzag simplex count exceeds {maximum}"
-                    )));
-                }
             }
         }
     }
@@ -73,24 +81,27 @@ fn simplex_limit(dimension: usize, limits: ProofLimits) -> usize {
     }
 }
 
-pub(super) fn validate_incidence_count(
-    dimensions: &[Vec<Vec<usize>>],
+struct Incidences {
     dimension: usize,
-    limits: ProofLimits,
-) -> Result<(), ProofError> {
-    let incidences = dimensions[dimension]
-        .len()
-        .checked_mul(dimension + 1)
-        .and_then(|count| {
-            dimensions[dimension + 1]
-                .len()
-                .checked_mul(dimension + 2)
-                .and_then(|next| count.checked_add(next))
-        })
-        .ok_or_else(|| ProofError::new("zigzag incidence count overflows"))?;
-    if incidences > limits.max_terms {
-        Err(ProofError::new("zigzag incidence count exceeds its limit"))
-    } else {
+    count: usize,
+    maximum: usize,
+}
+
+impl Incidences {
+    fn add(&mut self, dimension: usize, simplices: usize) -> Result<(), ProofError> {
+        // Only the requested dimension and its cofacets contribute to the two matrices.
+        if dimension < self.dimension {
+            return Ok(());
+        }
+        self.count = simplices
+            .checked_mul(dimension + 1)
+            .and_then(|added| self.count.checked_add(added))
+            .ok_or_else(|| ProofError::new("cohomology incidence count overflows"))?;
+        if self.count > self.maximum {
+            return Err(ProofError::new(
+                "cohomology incidence count exceeds its limit",
+            ));
+        }
         Ok(())
     }
 }
@@ -98,80 +109,62 @@ pub(super) fn validate_incidence_count(
 pub(super) fn coboundary_space(
     dimensions: &[Vec<Vec<usize>>],
     dimension: usize,
-    q_simplices: &[Vec<usize>],
     modulus: u32,
 ) -> Result<Vec<Vector>, ProofError> {
-    let rows = if dimension == 0 {
-        Vec::new()
-    } else {
-        image_rows(&dimensions[dimension - 1], q_simplices, u64::from(modulus))?
-    };
-    Ok(rref(rows, u64::from(modulus)))
+    if dimension == 0 {
+        return Ok(Vec::new());
+    }
+    let rows = image_rows(&dimensions[dimension - 1], &dimensions[dimension], modulus)?;
+    Ok(rref(rows, modulus))
 }
 
-pub(super) fn quotient_basis(
-    cocycles: Vec<Vector>,
-    coboundaries: &[Vector],
-    modulus: u32,
-) -> Vec<Vector> {
-    let mut quotient = Vec::new();
-    for mut cocycle in cocycles {
-        super::linear::reduce(&mut cocycle, coboundaries, u64::from(modulus));
-        if !cocycle.is_zero() {
-            quotient.push(cocycle);
-        }
-    }
-    quotient
+pub(super) fn simplex_positions(simplices: &[Vec<usize>]) -> BTreeMap<&[usize], usize> {
+    simplices
+        .iter()
+        .enumerate()
+        .map(|(position, simplex)| (simplex.as_slice(), position))
+        .collect()
 }
 
 pub(super) fn boundary_row(
     simplex: &[usize],
-    positions: &BTreeMap<Vec<usize>, usize>,
-    modulus: u64,
+    positions: &BTreeMap<&[usize], usize>,
+    modulus: u32,
 ) -> Result<Vector, ProofError> {
     let mut row = Vector::default();
     for removed in 0..simplex.len() {
         let mut face = simplex.to_vec();
         face.remove(removed);
         let position = positions
-            .get(&face)
+            .get(face.as_slice())
             .copied()
-            .ok_or_else(|| ProofError::new("zigzag coboundary omits a face"))?;
-        row.insert(position, sign(removed, modulus));
+            .ok_or_else(|| ProofError::new("cohomology coboundary omits a face"))?;
+        row.insert_nonzero(position, sign(removed, modulus));
     }
     Ok(row)
 }
 
-pub(super) fn image_rows(
+fn image_rows(
     faces: &[Vec<usize>],
     simplices: &[Vec<usize>],
-    modulus: u64,
+    modulus: u32,
 ) -> Result<Vec<Vector>, ProofError> {
-    let positions: BTreeMap<_, _> = faces
-        .iter()
-        .cloned()
-        .enumerate()
-        .map(|(position, simplex)| (simplex, position))
-        .collect();
+    let positions = simplex_positions(faces);
     let mut rows = vec![Vector::default(); faces.len()];
     for (simplex_position, simplex) in simplices.iter().enumerate() {
         for removed in 0..simplex.len() {
             let mut face = simplex.clone();
             face.remove(removed);
             let position = positions
-                .get(&face)
+                .get(face.as_slice())
                 .copied()
-                .ok_or_else(|| ProofError::new("zigzag boundary omits a face"))?;
-            rows[position].insert(simplex_position, sign(removed, modulus));
+                .ok_or_else(|| ProofError::new("cohomology boundary omits a face"))?;
+            rows[position].insert_nonzero(simplex_position, sign(removed, modulus));
         }
     }
     Ok(rows)
 }
 
-fn sign(position: usize, modulus: u64) -> u32 {
-    if position % 2 == 0 {
-        1
-    } else {
-        (modulus - 1) as u32
-    }
+fn sign(position: usize, modulus: u32) -> u32 {
+    if position % 2 == 0 { 1 } else { modulus - 1 }
 }

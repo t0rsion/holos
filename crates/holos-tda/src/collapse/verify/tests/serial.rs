@@ -4,9 +4,7 @@ use super::common::{
 };
 
 use crate::collapse::verify::{verify_dense, verify_sparse};
-use crate::collapse::{
-    CollapseCertificate, CollapseCompleteness, CollapsedRips, RemovalStep, SchedulePosition,
-};
+use crate::collapse::{CollapseCertificate, CollapsedRips, RemovalStep};
 use crate::{DistanceMatrix, SparseDistanceMatrix};
 
 #[test]
@@ -23,6 +21,17 @@ fn accepts_triangle_removal_sparse() {
         verify_sparse(&triangle_sparse(), None, &triangle_result()),
         Ok(())
     );
+}
+
+#[test]
+fn rejects_unknown_algorithm_version() {
+    for version in [0u32, 2, 3, 99] {
+        let mut result = triangle_result();
+        result.certificate.algorithm_version = version;
+        let err = verify_dense(&triangle_dense(), None, &result).unwrap_err();
+        assert_eq!(err.step, None);
+        assert!(err.message.contains("algorithm version"), "{}", err.message);
+    }
 }
 
 #[test]
@@ -57,10 +66,6 @@ fn rejects_non_dominating_apex() {
         .unwrap(),
         certificate: CollapseCertificate {
             algorithm_version: 1,
-            objective: None,
-            completeness: CollapseCompleteness::CompleteFixedPoint,
-            work_limit: None,
-            work_used: 0,
             vertex_count: 4,
             requested_threshold: None,
             terminal_level: 1.0,
@@ -70,12 +75,11 @@ fn rejects_non_dominating_apex() {
                 u: 0,
                 v: 1,
                 value: 1.0,
-                position: SchedulePosition::Pass(1),
+                pass: 1,
                 witnesses: vec![(1.0, 2)],
             }],
         },
         stats: stats_for(5, 4),
-        timings: Default::default(),
     };
     let err = verify_dense(&dist, None, &result).unwrap_err();
     assert_eq!(err.step, Some(0));
@@ -126,10 +130,6 @@ fn rejects_missed_removable_edge() {
         matrix: triangle_sparse(),
         certificate: CollapseCertificate {
             algorithm_version: 1,
-            objective: None,
-            completeness: CollapseCompleteness::CompleteFixedPoint,
-            work_limit: None,
-            work_used: 0,
             vertex_count: 3,
             requested_threshold: None,
             terminal_level: 1.0,
@@ -138,7 +138,6 @@ fn rejects_missed_removable_edge() {
             steps: vec![],
         },
         stats: stats_for(3, 3),
-        timings: Default::default(),
     };
     let err = verify_dense(&triangle_dense(), None, &result).unwrap_err();
     assert_eq!(err.step, None);
@@ -154,10 +153,6 @@ fn accepts_isolated_edge_with_empty_certificate() {
         matrix: SparseDistanceMatrix::from_triplets(2, &[(0, 1, 1.0)]).unwrap(),
         certificate: CollapseCertificate {
             algorithm_version: 1,
-            objective: None,
-            completeness: CollapseCompleteness::CompleteFixedPoint,
-            work_limit: None,
-            work_used: 0,
             vertex_count: 2,
             requested_threshold: None,
             terminal_level: 1.0,
@@ -166,7 +161,6 @@ fn accepts_isolated_edge_with_empty_certificate() {
             steps: vec![],
         },
         stats: stats_for(1, 1),
-        timings: Default::default(),
     };
     assert_eq!(verify_dense(&dist, None, &result), Ok(()));
 }
@@ -174,7 +168,7 @@ fn accepts_isolated_edge_with_empty_certificate() {
 #[test]
 fn rejects_zero_pass_number() {
     let mut result = triangle_result();
-    result.certificate.steps[0].position = SchedulePosition::Pass(0);
+    result.certificate.steps[0].pass = 0;
     let err = verify_dense(&triangle_dense(), None, &result).unwrap_err();
     assert_eq!(err.step, Some(0));
     assert!(err.message.contains("1-based"), "{}", err.message);
@@ -302,7 +296,7 @@ fn rejects_out_of_schedule_order_within_pass() {
 #[test]
 fn rejects_first_pass_not_one() {
     let mut result = triangle_result();
-    result.certificate.steps[0].position = SchedulePosition::Pass(2);
+    result.certificate.steps[0].pass = 2;
     let err = verify_dense(&triangle_dense(), None, &result).unwrap_err();
     assert_eq!(err.step, Some(0));
     assert!(err.message.contains("first step"), "{}", err.message);
@@ -351,8 +345,8 @@ fn accepts_production_certificates() {
 #[test]
 fn rejects_pass_gap() {
     let mut result = k4_result();
-    result.certificate.steps[1].position = SchedulePosition::Pass(3);
-    result.certificate.steps[2].position = SchedulePosition::Pass(3);
+    result.certificate.steps[1].pass = 3;
+    result.certificate.steps[2].pass = 3;
     let err = verify_dense(&k4_dense(), None, &result).unwrap_err();
     assert_eq!(err.step, Some(1));
     assert!(err.message.contains("skips pass 2"), "{}", err.message);

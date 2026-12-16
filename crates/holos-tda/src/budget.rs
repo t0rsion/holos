@@ -1,4 +1,4 @@
-//! Worker budget for the parallel regions of one reduction.
+//! Worker budget for the parallel regions of one solve.
 //!
 //! [`RipsParams::threads`](crate::RipsParams::threads) is the most workers a
 //! run may use, not the number every region must use. A region with little
@@ -7,20 +7,28 @@
 //! turns its own work estimate into a worker count, and one worker means the
 //! serial path.
 //!
-//! The constants come from timing grids on the engineering tuning set at 1,
-//! 2, 4, and 8 requested workers. A decision table in the tests pins them,
-//! so a changed constant fails a test instead of moving timings unannounced.
+//! A decision table in the tests pins the worker counts at each crossover.
 
-/// A parallel region of the reduction. Each region has its own work unit.
+/// Build a private worker pool for one stage of a solve.
+pub(crate) fn thread_pool(threads: usize) -> crate::Result<rayon::ThreadPool> {
+    debug_assert!(threads > 1);
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build()
+        .map_err(|error| crate::Error::Io(format!("thread pool: {error}")))
+}
+
+/// A parallel region of a solve. Each region has its own work unit.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Region {
+    /// Filling the lower triangle of a point cloud. Work counts point pairs.
+    Distances,
     /// Sorting a simplex slice: the edge list before the dim-0 walk, and
     /// the assembled columns of one dimension. Work is the element count.
     Sort,
     /// Testing dim-0 cycle edges for a zero-apparent cofacet. Work is the
     /// cycle edge count, or the bound the dim-0 walk has before it counts
-    /// them. On the activation rows the count also picks the walk's block
-    /// size: one worker uses a smaller block.
+    /// them. With activation rows, each tied diameter is one batch.
     Prefilter,
     /// Cofacet assembly of one dimension. Work is the source simplex count.
     Assemble,
@@ -32,6 +40,7 @@ impl Region {
     /// Work per worker before the region splits.
     const fn work_per_worker(self) -> usize {
         match self {
+            Region::Distances => 65_536,
             Region::Sort => 10_000,
             Region::Prefilter => 64,
             Region::Assemble => 128,
@@ -49,12 +58,12 @@ pub(crate) fn workers(region: Region, work: usize, threads: usize) -> usize {
     (work / region.work_per_worker()).clamp(1, threads)
 }
 
-/// The pinned decision table: `(region, work, threads, workers)`. Each row
-/// sits at a measured crossover or at a budget limit. A change to a
-/// constant in `Region::work_per_worker` breaks a row, and the test names
-/// it.
+/// Each row gives the region, work, requested threads, and expected workers.
 #[cfg(test)]
 const DECISIONS: &[(Region, usize, usize, usize)] = &[
+    (Region::Distances, 131_071, 8, 1),
+    (Region::Distances, 131_072, 8, 2),
+    (Region::Distances, 262_144, 4, 4),
     (Region::Sort, 0, 8, 1),
     (Region::Sort, 19_999, 8, 1),
     (Region::Sort, 20_000, 8, 2),
@@ -105,6 +114,7 @@ mod tests {
     #[test]
     fn workers_never_exceed_the_budget() {
         for region in [
+            Region::Distances,
             Region::Sort,
             Region::Prefilter,
             Region::Assemble,

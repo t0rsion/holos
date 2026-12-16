@@ -56,3 +56,22 @@ fn flag_builder_uses_global_labels_and_clique_diameters() {
     assert_eq!(complex.simplices()[2][0].vertices(), &[4, 8, 9]);
     assert_eq!(complex.simplices()[2][0].grade().value(), 2.0);
 }
+
+#[test]
+fn flag_builder_rejects_unrepresentable_dimension_storage() {
+    let graph = SparseDistanceMatrix::from_triplets(1, &[]).unwrap();
+    let build = |max_dimension| {
+        FilteredSimplicialComplex::from_flag_graph(
+            &graph,
+            &[0],
+            FlagComplexParams {
+                max_dimension,
+                threshold: None,
+                limits: ComplexLimits::default(),
+            },
+        )
+    };
+    assert!(build(usize::MAX).is_err());
+    assert!(build(usize::MAX - 1).is_err());
+    assert_eq!(build(3).unwrap().simplices().len(), 4);
+}

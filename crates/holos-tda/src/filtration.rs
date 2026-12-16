@@ -1,7 +1,6 @@
 //! Explicit filtered simplicial complexes and filtration grades.
 //!
-//! Relative interfaces and explicit certificates take
-//! [`FilteredSimplicialComplex`] values.
+//! Explicit certificates take [`FilteredSimplicialComplex`] values.
 
 mod flag;
 mod grade;

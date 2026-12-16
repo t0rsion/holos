@@ -11,8 +11,9 @@ from collections import Counter
 from collections.abc import Sequence
 from pathlib import Path
 
+from .environment import collect_environment
 from .execute import StudyResult, run_study
-from .record import collect_environment, write_record
+from .record import write_record
 
 DEFAULT_AFFINITY = "0-3,12-15"
 
@@ -30,7 +31,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
             "research-bench": options.research_bench.resolve(),
         }
         _require_binaries(binaries)
-        with tempfile.TemporaryDirectory(prefix="holos-v09-bipersistence-") as name:
+        with tempfile.TemporaryDirectory(prefix="holos-bipersistence-") as name:
             study = run_study(
                 binaries["holos"],
                 binaries["holos-check"],
@@ -47,7 +48,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
         )
         write_record(options.output.resolve(), environment, study)
     except (OSError, RuntimeError, subprocess.SubprocessError, ValueError) as error:
-        print(f"v09-bipersistence: {error}", file=sys.stderr)
+        print(f"Bipersistence study failed with {error}", file=sys.stderr)
         return 1
     print(f"wrote {options.output.resolve()}")
     return 0

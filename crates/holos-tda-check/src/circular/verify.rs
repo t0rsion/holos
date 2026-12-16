@@ -3,45 +3,33 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::ProofError;
 use crate::cohomology::{self, ContinuationKind, Space};
 
-use super::linear;
+use super::linear::{self, CheckedPotential};
 use super::model::{
-    CheckedState, CircularProofLimits, Claim, CoordinateClaim, StateClaim,
+    CircularProofLimits, Claim, ContinuationClaim, CoordinateClaim, GraphClaim,
     VerifiedCircularContinuationKind,
 };
 
-pub(super) fn verify_state(
-    state: &StateClaim,
+pub(super) fn verify_source(
     claim: &Claim,
     limits: CircularProofLimits,
-) -> Result<CheckedState, ProofError> {
+) -> Result<(Space, CheckedPotential), ProofError> {
     let space = Space::build(
-        state.vertex_count,
+        claim.graph.vertex_count,
         1,
-        &state.edges,
+        &claim.graph.edges,
         claim.modulus,
         limits.proof,
     )?;
-    let Some(coordinate) = &state.coordinate else {
-        return Ok(CheckedState {
-            space,
-            relative_residual: None,
-            divisibility: None,
-        });
-    };
-    let (divisibility, relative_residual) = verify_coordinate(state, claim, &space, coordinate)?;
-    Ok(CheckedState {
-        space,
-        relative_residual: Some(relative_residual),
-        divisibility: Some(divisibility),
-    })
+    let checked = verify_coordinate(&claim.graph, claim, &space, &claim.coordinate)?;
+    Ok((space, checked))
 }
 
 fn verify_coordinate(
-    state: &StateClaim,
+    state: &GraphClaim,
     claim: &Claim,
     space: &Space,
     coordinate: &CoordinateClaim,
-) -> Result<(u64, f64), ProofError> {
+) -> Result<CheckedPotential, ProofError> {
     verify_space_identifier(state, claim, space, coordinate)?;
     verify_active_terms(state, coordinate)?;
     verify_source_class(state, claim, space, coordinate)?;
@@ -50,13 +38,26 @@ fn verify_coordinate(
         .iter()
         .copied()
         .collect::<BTreeMap<_, _>>();
-    let divisibility = verify_integral_claim(state, claim, coordinate, &integral)?;
-    let residual = verify_potential_claim(state, claim, coordinate, &integral)?;
-    Ok((divisibility, residual))
+    linear::check_integer_triangle_closure(state.vertex_count, &state.edges, &integral)?;
+    linear::check_reduction(
+        &state.edges,
+        &coordinate.source,
+        &integral,
+        coordinate.field_multiplier,
+        claim.modulus,
+    )?;
+    linear::verify_harmonic_claim(
+        "circular",
+        &state.edges,
+        &integral,
+        coordinate.divisibility,
+        &coordinate.potential,
+        claim.tolerance,
+    )
 }
 
 fn verify_space_identifier(
-    state: &StateClaim,
+    state: &GraphClaim,
     claim: &Claim,
     space: &Space,
     coordinate: &CoordinateClaim,
@@ -76,7 +77,7 @@ fn verify_space_identifier(
     Ok(())
 }
 
-fn verify_active_terms(state: &StateClaim, coordinate: &CoordinateClaim) -> Result<(), ProofError> {
+fn verify_active_terms(state: &GraphClaim, coordinate: &CoordinateClaim) -> Result<(), ProofError> {
     let active = state.edges.iter().copied().collect::<BTreeSet<_>>();
     if coordinate
         .source
@@ -93,7 +94,7 @@ fn verify_active_terms(state: &StateClaim, coordinate: &CoordinateClaim) -> Resu
 }
 
 fn verify_source_class(
-    state: &StateClaim,
+    state: &GraphClaim,
     claim: &Claim,
     space: &Space,
     coordinate: &CoordinateClaim,
@@ -113,63 +114,14 @@ fn verify_source_class(
     Ok(())
 }
 
-fn verify_integral_claim(
-    state: &StateClaim,
-    claim: &Claim,
-    coordinate: &CoordinateClaim,
-    integral: &BTreeMap<crate::cohomology::Edge, i64>,
-) -> Result<u64, ProofError> {
-    linear::check_integer_triangle_closure(state.vertex_count, &state.edges, integral)?;
-    linear::check_reduction(
-        &state.edges,
-        &coordinate.source,
-        integral,
-        coordinate.field_multiplier,
-        claim.modulus,
-    )?;
-    let divisibility = linear::integral_divisibility(state.vertex_count, &state.edges, integral)?;
-    if divisibility != coordinate.divisibility {
-        return Err(ProofError::new("circular integral divisibility is wrong"));
-    }
-    Ok(divisibility)
-}
-
-fn verify_potential_claim(
-    state: &StateClaim,
-    claim: &Claim,
-    coordinate: &CoordinateClaim,
-    integral: &BTreeMap<crate::cohomology::Edge, i64>,
-) -> Result<f64, ProofError> {
-    let roots = linear::component_roots(state.vertex_count, &state.edges);
-    if roots
-        .iter()
-        .any(|&root| coordinate.potential[root].to_bits() != 0)
-    {
-        return Err(ProofError::new(
-            "circular potential does not use the canonical component gauge",
-        ));
-    }
-    let relative_residual =
-        linear::relative_residual(&state.edges, integral, &coordinate.potential, &roots)?;
-    if relative_residual > claim.tolerance {
-        return Err(ProofError::new(format!(
-            "circular relative residual {relative_residual} exceeds {}",
-            claim.tolerance
-        )));
-    }
-    Ok(relative_residual)
-}
-
 pub(super) fn verify_continuation(
     claim: &Claim,
-    checked: &[CheckedState],
+    old: &Space,
+    declared: &ContinuationClaim,
     limits: CircularProofLimits,
-) -> Result<Option<VerifiedCircularContinuationKind>, ProofError> {
-    let Some(declared) = &claim.continuation else {
-        return Ok(None);
-    };
-    let old_state = &claim.states[0];
-    let new_state = &claim.states[1];
+) -> Result<Option<CheckedPotential>, ProofError> {
+    let old_state = &claim.graph;
+    let new_state = &declared.graph;
     if old_state.vertex_count != new_state.vertex_count {
         return Err(ProofError::new(
             "circular continuation changes the labeled vertex set",
@@ -188,18 +140,17 @@ pub(super) fn verify_continuation(
         claim.modulus,
         limits.proof,
     )?;
-    let selected = &old_state
-        .coordinate
-        .as_ref()
-        .ok_or_else(|| ProofError::new("circular continuation has no old coordinate"))?
-        .class;
-    let actual = cohomology::continuation(
-        &checked[0].space,
-        &checked[1].space,
-        &common,
-        selected,
+    let mut target_limits = limits.proof;
+    target_limits.max_triangles -= old.triangle_count;
+    let new = Space::build(
+        new_state.vertex_count,
+        1,
+        &new_state.edges,
         claim.modulus,
+        target_limits,
     )?;
+    let actual =
+        cohomology::continuation(old, &new, &common, &claim.coordinate.class, claim.modulus)?;
     let actual_kind = verified_kind(actual.kind);
     if actual_kind != declared.kind
         || actual.target != declared.target
@@ -209,7 +160,7 @@ pub(super) fn verify_continuation(
             "circular continuation claim differs from the exact relation",
         ));
     }
-    let new_coordinate = new_state.coordinate.as_ref();
+    let new_coordinate = declared.coordinate.as_ref();
     if (actual_kind == VerifiedCircularContinuationKind::Unique) != new_coordinate.is_some() {
         return Err(ProofError::new(
             "circular continuation coordinate does not match its status",
@@ -220,7 +171,9 @@ pub(super) fn verify_continuation(
             "continued circular coordinate names the wrong target class",
         ));
     }
-    Ok(Some(actual_kind))
+    new_coordinate
+        .map(|coordinate| verify_coordinate(new_state, claim, &new, coordinate))
+        .transpose()
 }
 
 fn verified_kind(kind: ContinuationKind) -> VerifiedCircularContinuationKind {

@@ -9,7 +9,7 @@ mod wire;
 
 pub use claims::{BipersistenceProofLimits, VerifiedBipersistence};
 
-use crate::ProofError;
+use crate::{PersistentSourceEdge, ProofError};
 use module::CheckedModule;
 use wire::MAGIC;
 
@@ -21,17 +21,32 @@ pub fn is_bipersistence(bytes: &[u8]) -> bool {
 /// Verify a bounded `HOLOSBP` finite bipersistence artifact.
 ///
 /// The checker validates the declared finite degree-Rips grid. It rebuilds
-/// every `H¹` space and cover restriction, checks every square, and recomputes
-/// each rectangle rank and class-extension atlas.
+/// every `H¹` space and cover restriction, checks each square, and recomputes
+/// rectangle ranks, connected-region ranks, and class-extension atlases. It
+/// checks circular-family entries against their extensions and independently
+/// verifies successful nested coordinates. For a failed lift or solve, it
+/// checks the status shape but does not confirm which computation failed.
 pub fn verify_bipersistence(
     bytes: &[u8],
     limits: BipersistenceProofLimits,
 ) -> Result<VerifiedBipersistence, ProofError> {
+    verify_bipersistence_with_source(bytes, limits).map(|(summary, _)| summary)
+}
+
+/// Verify a `HOLOSBP` artifact and return its summary and source edges.
+///
+/// The checks match [`verify_bipersistence`]. The edges follow canonical
+/// endpoint order and include any stored weights above the last scale.
+/// [`VerifiedBipersistence::vertices`] includes isolated vertices.
+pub fn verify_bipersistence_with_source(
+    bytes: &[u8],
+    limits: BipersistenceProofLimits,
+) -> Result<(VerifiedBipersistence, Vec<PersistentSourceEdge>), ProofError> {
     let claim = wire::decode_claim(bytes, limits)?;
     let checked = CheckedModule::build(&claim, limits)?;
     checked.verify_claims(&claim, limits)?;
     let status_counts = circular_family_status_counts(&claim);
-    Ok(VerifiedBipersistence {
+    let summary = VerifiedBipersistence {
         vertices: claim.vertex_count,
         edges: claim.edges.len(),
         scales: claim.scale_bits.len(),
@@ -47,7 +62,8 @@ pub fn verify_bipersistence(
         circular_family_solve_failures: status_counts[2],
         circular_family_not_attempted: status_counts[3],
         modulus: claim.modulus,
-    })
+    };
+    Ok((summary, claim.edges))
 }
 
 fn circular_family_status_counts(claim: &claims::Claim) -> [usize; 4] {

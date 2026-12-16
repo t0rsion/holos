@@ -5,7 +5,7 @@ build-backend = "maturin"
 
 [project]
 name = "holos-tda"
-version = "0.9.0"
+version = "0.10.0"
 description = "Vietoris-Rips persistence and checked degree-Rips modules"
 readme = "README.md"
 license = "MIT OR Apache-2.0"
@@ -22,6 +22,9 @@ classifiers = [
     "Programming Language :: Rust",
     "Topic :: Scientific/Engineering :: Mathematics",
 ]
+
+[project.optional-dependencies]
+torch = ["numpy", "torch>=2"]
 
 [project.urls]
 Homepage = "https://github.com/t0rsion/holos"

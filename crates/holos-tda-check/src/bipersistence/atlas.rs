@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::ProofError;
+use crate::linear::{Vector, affine_solution};
 
 use super::claims::*;
-use super::linear::{affine_solution, coordinate_vector, public_terms};
+use super::linear::{coordinate_vector, public_terms};
 use super::module::CheckedModule;
 
 impl CheckedModule {
@@ -38,11 +39,7 @@ impl CheckedModule {
         })
     }
 
-    fn extensions(
-        &self,
-        base_grade: Grade,
-        base: &super::linear::Vector,
-    ) -> Result<Vec<Extension>, ProofError> {
+    fn extensions(&self, base_grade: Grade, base: &Vector) -> Result<Vec<Extension>, ProofError> {
         let mut extensions = Vec::new();
         for scale in base_grade.scale..self.scale_count() {
             for density in base_grade.density..self.density_count() {
@@ -56,7 +53,7 @@ impl CheckedModule {
         &self,
         base_grade: Grade,
         grade: Grade,
-        base: &super::linear::Vector,
+        base: &Vector,
     ) -> Result<Extension, ProofError> {
         let map = self.map(base_grade, grade)?;
         let (kind, class, ambiguity) = match affine_solution(&map.columns, base, self.modulus) {

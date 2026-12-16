@@ -68,6 +68,26 @@ fn selected_coordinate_handoff_is_checked_without_a_space_identifier() {
 }
 
 #[test]
+fn coordinate_embeds_the_standalone_bytes_at_the_exact_limit() {
+    let class = class_artifact(47);
+    let coordinate =
+        PersistentCoordinateArtifact::build(&class, CircularCoordinateParams::default(), None)
+            .unwrap();
+    let mut limits = CertificateLimits::default();
+    let inner = class.encode(limits).unwrap();
+    let outer = coordinate.encode(limits).unwrap();
+    let (start, end) = nested_bounds(&outer);
+    assert_eq!(&outer[start..end], inner);
+    limits.max_bytes = inner.len();
+    assert_eq!(class.encode(limits).unwrap(), inner);
+    assert!(coordinate.encode(limits).is_err());
+    limits.max_bytes = outer.len() - 1;
+    assert!(coordinate.encode(limits).is_err());
+    limits.max_bytes = outer.len();
+    assert_eq!(coordinate.encode(limits).unwrap(), outer);
+}
+
+#[test]
 fn selected_coordinate_ignores_full_space_limits() {
     let class = class_artifact(47);
     let params = CircularCoordinateParams::default().with_cohomology_limits(CohomologyLimits {

@@ -1,26 +1,61 @@
 use crate::{
-    BipersistenceModule, CircularCoordinateParams, DegreeRipsBifiltration, DegreeRipsParams, Error,
-    Result, SparseDistanceMatrix,
+    BipersistenceModule, CircularCoordinateFamily, CircularCoordinateParams,
+    DegreeRipsBifiltration, DegreeRipsParams, Error, Result, SparseDistanceMatrix,
 };
 
 use super::BipersistenceArtifactLimits;
 use super::build::{circular_family_claim, validate_circular_iteration_limit};
+use super::digest::hash_payload;
 use super::model::{
     ArtifactCircularEntry, ArtifactCircularStatus, ArtifactEdge, BipersistenceArtifact,
 };
+use super::wire::encode_payload;
 
 impl BipersistenceArtifact {
     /// Reconstruct the module and compare every stored claim.
     pub fn verify(&self, limits: BipersistenceArtifactLimits) -> Result<()> {
+        self.verified_payload(limits, None, drop).map(drop)
+    }
+
+    pub(super) fn verified_payload<T>(
+        &self,
+        limits: BipersistenceArtifactLimits,
+        families: Option<&mut Vec<CircularCoordinateFamily>>,
+        retain: impl FnOnce(BipersistenceModule) -> T,
+    ) -> Result<(Vec<u8>, T)> {
         self.validate_claims(limits)?;
+        // Ordinary verification drops the module before allocating the payload.
+        let retained = retain(self.replay_claims(limits, families)?);
+        let payload = encode_payload(self)?;
+        if payload
+            .len()
+            .checked_add(self.digest.len())
+            .is_none_or(|size| size > limits.max_bytes)
+        {
+            return Err(Error::InvalidInput(
+                "bipersistence artifact exceeds its byte limit".into(),
+            ));
+        }
+        if hash_payload(&payload) != self.digest {
+            return Err(Error::InvalidInput(
+                "bipersistence artifact digest differs from its content".into(),
+            ));
+        }
+        Ok((payload, retained))
+    }
+
+    fn replay_claims(
+        &self,
+        limits: BipersistenceArtifactLimits,
+        families: Option<&mut Vec<CircularCoordinateFamily>>,
+    ) -> Result<BipersistenceModule> {
         let module = self.replay_module(limits)?;
         self.require_module(&module)?;
         self.verify_rectangle_ranks(&module)?;
         self.verify_region_ranks(&module)?;
         self.verify_class_atlases(&module)?;
-        self.verify_circular_families(&module, limits)?;
-        self.verify_digest()?;
-        Ok(())
+        self.verify_circular_families(&module, limits, families)?;
+        Ok(module)
     }
 
     fn validate_claims(&self, limits: BipersistenceArtifactLimits) -> Result<()> {
@@ -110,7 +145,11 @@ impl BipersistenceArtifact {
         &self,
         module: &BipersistenceModule,
         limits: BipersistenceArtifactLimits,
+        mut families: Option<&mut Vec<CircularCoordinateFamily>>,
     ) -> Result<()> {
+        if let Some(out) = &mut families {
+            out.reserve_exact(self.circular_families.len());
+        }
         for family in &self.circular_families {
             let atlas = self
                 .class_atlases
@@ -123,7 +162,7 @@ impl BipersistenceArtifact {
                         "a circular family does not name a stored class atlas".into(),
                     )
                 })?;
-            let expected = circular_family_claim(
+            let (expected, replayed) = circular_family_claim(
                 module,
                 atlas,
                 CircularCoordinateParams {
@@ -138,15 +177,9 @@ impl BipersistenceArtifact {
                     "a circular family differs from exact replay".into(),
                 ));
             }
-        }
-        Ok(())
-    }
-
-    fn verify_digest(&self) -> Result<()> {
-        if self.compute_digest()? != self.digest {
-            return Err(Error::InvalidInput(
-                "bipersistence artifact digest differs from its content".into(),
-            ));
+            if let Some(out) = &mut families {
+                out.push(replayed);
+            }
         }
         Ok(())
     }
@@ -155,41 +188,28 @@ impl BipersistenceArtifact {
         &self,
         limits: BipersistenceArtifactLimits,
     ) -> Result<SparseDistanceMatrix> {
-        if self.edges.len() > limits.max_source_edges {
+        let (vertices, edges) = self.source();
+        if edges.len() > limits.max_source_edges {
             return Err(Error::InvalidInput(
                 "bipersistence source edge count exceeds its limit".into(),
             ));
         }
-        SparseDistanceMatrix::from_triplets(
-            self.vertex_count,
-            &self
-                .edges
-                .iter()
-                .map(|edge| (edge.u, edge.v, f64::from_bits(edge.value_bits)))
-                .collect::<Vec<_>>(),
-        )
+        SparseDistanceMatrix::from_triplets(vertices, &edges.collect::<Vec<_>>())
     }
 
     pub(super) fn require_module(&self, module: &BipersistenceModule) -> Result<()> {
         let source = module.degree_rips().source();
-        let source_edges = source
-            .edges()
-            .map(|(u, v, value)| ArtifactEdge {
-                u,
-                v,
-                value_bits: value.to_bits(),
-            })
-            .collect::<Vec<_>>();
-        let scale_bits = module
-            .scales()
-            .iter()
-            .map(|scale| scale.to_bits())
-            .collect::<Vec<_>>();
+        let source_edges = source.edges().map(|(u, v, value)| ArtifactEdge {
+            u,
+            v,
+            value_bits: value.to_bits(),
+        });
+        let scale_bits = module.scales().iter().map(|scale| scale.to_bits());
         if source.len() != self.vertex_count
-            || source_edges != self.edges
+            || source_edges.ne(self.edges.iter().copied())
             || module.degree_rips().threshold().to_bits() != self.threshold_bits
             || module.modulus() != self.modulus
-            || scale_bits != self.scale_bits
+            || scale_bits.ne(self.scale_bits.iter().copied())
             || module.minimum_degrees() != self.minimum_degrees
             || module.nodes() != self.nodes
             || module.cover_maps() != self.cover_maps

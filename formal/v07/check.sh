@@ -4,17 +4,9 @@ set -euo pipefail
 proof_dir="$(cd "$(dirname "$0")" && pwd)"
 
 proofs=(
-    blocker_necessity
-    branch_partition
-    disjoint_bound
-    component_feasibility
-    frontier_composition
-    maximal_failures
     relative_boundary
-    portfolio_argmin
     reduction_factorization
     unique_pivot_pairing
-    radius_graph_completeness
 )
 
 for proof in "${proofs[@]}"; do

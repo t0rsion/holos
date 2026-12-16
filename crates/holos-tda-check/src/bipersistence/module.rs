@@ -2,11 +2,12 @@ use std::collections::BTreeMap;
 
 use crate::ProofError;
 use crate::circular::verify_single_binding;
+use crate::linear::rank;
 use crate::{cohomology::MapTerm, inverse_mod};
 
 use super::claims::*;
 use super::grid::degree_table;
-use super::linear::{LinearMap, coordinate_vector};
+use super::linear::{LinearMap, coordinate_vector, public_terms};
 use super::node::{CheckedNode, build_nodes, validate_grid};
 
 pub(crate) struct CheckedModule {
@@ -16,6 +17,20 @@ pub(crate) struct CheckedModule {
     pub(crate) nodes: Vec<CheckedNode>,
     pub(crate) maps: Vec<MapClaim>,
     pub(crate) map_positions: BTreeMap<(Grade, Grade), usize>,
+    identity_covers: bool,
+}
+
+fn is_identity(columns: &[Column], source_rank: usize, target_rank: usize) -> bool {
+    source_rank == target_rank
+        && columns.len() == source_rank
+        && columns.iter().enumerate().all(|(i, column)| {
+            column.source == i
+                && column.image
+                    == [Term {
+                        basis: i,
+                        coefficient: 1,
+                    }]
+        })
 }
 
 impl CheckedModule {
@@ -33,6 +48,7 @@ impl CheckedModule {
             nodes,
             maps: Vec::new(),
             map_positions: BTreeMap::new(),
+            identity_covers: true,
         };
         module.add_cover_maps()?;
         module.verify_cover_maps(&claim.cover_maps)?;
@@ -259,7 +275,7 @@ impl CheckedModule {
         Ok(())
     }
 
-    pub(crate) fn push_map(&mut self, lower: Grade, upper: Grade) -> Result<(), ProofError> {
+    fn push_map(&mut self, lower: Grade, upper: Grade) -> Result<(), ProofError> {
         let lower_node = self.node(lower)?;
         let upper_node = self.node(upper)?;
         if lower_node
@@ -271,30 +287,30 @@ impl CheckedModule {
                 "a degree-Rips cover is not a simplicial inclusion",
             ));
         }
-        let (columns, rank) = upper_node
+        let images = upper_node
             .space
             .restriction_to(&lower_node.space, self.modulus)?;
+        let columns = images
+            .iter()
+            .enumerate()
+            .map(|(source, image)| Column {
+                source,
+                image: public_terms(image),
+            })
+            .collect();
         let map = MapClaim {
             lower,
             upper,
             source_space: upper_node.space_id,
             target_space: lower_node.space_id,
-            rank,
-            columns: columns
-                .into_iter()
-                .enumerate()
-                .map(|(source, image)| Column {
-                    source,
-                    image: image
-                        .into_iter()
-                        .map(|term| Term {
-                            basis: term.target,
-                            coefficient: term.coefficient,
-                        })
-                        .collect(),
-                })
-                .collect(),
+            rank: rank(images, self.modulus),
+            columns,
         };
+        self.identity_covers &= is_identity(
+            &map.columns,
+            upper_node.space.rank(),
+            lower_node.space.rank(),
+        );
         self.map_positions.insert((lower, upper), self.maps.len());
         self.maps.push(map);
         Ok(())
@@ -340,51 +356,26 @@ impl CheckedModule {
 
     pub(crate) fn map(&self, lower: Grade, upper: Grade) -> Result<LinearMap, ProofError> {
         self.validate_comparable(lower, upper)?;
-        let (current, composed) = self.compose_scale_path(lower, upper)?;
-        self.compose_density_path(lower, current, composed)
-    }
-
-    fn compose_scale_path(
-        &self,
-        lower: Grade,
-        upper: Grade,
-    ) -> Result<(Grade, LinearMap), ProofError> {
-        let mut composed = LinearMap::identity(self.node(upper)?.space.rank());
-        let mut current = upper;
-        while current.scale > lower.scale {
-            let next = Grade {
-                scale: current.scale - 1,
-                density: current.density,
-            };
-            composed = LinearMap::compose(
-                &self.linear(self.cover(next, current)?)?,
-                &composed,
-                self.modulus,
-            )?;
-            current = next;
+        let source = self.node(upper)?;
+        let target = self.node(lower)?;
+        // Checked inclusions nest the edge sets. Equal counts give the same
+        // graph and the same canonical H1 basis, even if isolates differ.
+        if self.identity_covers || source.edges.len() == target.edges.len() {
+            return Ok(LinearMap::identity(source.space.rank()));
         }
-        Ok((current, composed))
-    }
-
-    fn compose_density_path(
-        &self,
-        lower: Grade,
-        mut current: Grade,
-        mut composed: LinearMap,
-    ) -> Result<LinearMap, ProofError> {
-        while current.density > lower.density {
-            let next = Grade {
-                scale: current.scale,
-                density: current.density - 1,
-            };
-            composed = LinearMap::compose(
-                &self.linear(self.cover(next, current)?)?,
-                &composed,
-                self.modulus,
-            )?;
-            current = next;
+        if let Some(&index) = self.map_positions.get(&(lower, upper)) {
+            return self.linear(&self.maps[index]);
         }
-        Ok(composed)
+        // Restrict directly so query cost does not grow with the grid path.
+        Ok(LinearMap {
+            source_rank: source.space.rank(),
+            target_rank: target.space.rank(),
+            columns: if source.space.rank() == 0 {
+                Vec::new()
+            } else {
+                source.space.restriction_to(&target.space, self.modulus)?
+            },
+        })
     }
 
     pub(crate) fn check_squares(&self) -> Result<(), ProofError> {
@@ -584,5 +575,35 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn identity_requires_each_basis_vector_with_unit_coefficient() {
+        let mut columns: Vec<_> = (0..2)
+            .map(|i| Column {
+                source: i,
+                image: vec![Term {
+                    basis: i,
+                    coefficient: 1,
+                }],
+            })
+            .collect();
+        assert!(is_identity(&[], 0, 0));
+        assert!(is_identity(&columns, 2, 2));
+        assert!(!is_identity(&columns, 2, 3));
+        assert!(!is_identity(&columns, 3, 3));
+        columns[1].source = 0;
+        assert!(!is_identity(&columns, 2, 2));
+        columns[1].source = 1;
+        columns[1].image[0].coefficient = 2;
+        assert!(!is_identity(&columns, 2, 2));
+        columns[1].image[0].coefficient = 1;
+        columns[1].image[0].basis = 0;
+        assert!(!is_identity(&columns, 2, 2));
+        columns[1].image.push(Term {
+            basis: 1,
+            coefficient: 1,
+        });
+        assert!(!is_identity(&columns, 2, 2));
     }
 }

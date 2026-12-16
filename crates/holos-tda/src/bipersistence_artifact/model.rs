@@ -8,7 +8,7 @@ use crate::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct BipersistenceArtifactLimits {
-    /// Largest accepted artifact byte count.
+    /// Largest accepted artifact size in bytes, including the digest.
     pub max_bytes: usize,
     /// Largest source graph edge count.
     pub max_source_edges: usize,
@@ -136,4 +136,49 @@ pub struct BipersistenceArtifact {
     pub(super) class_atlases: Vec<CohomologyClassAtlas>,
     pub(super) circular_families: Vec<ArtifactCircularFamily>,
     pub(super) digest: [u8; 32],
+}
+
+impl BipersistenceArtifact {
+    /// Return the source vertex count and an iterator over the stored weighted edges.
+    ///
+    /// The count includes isolated vertices. Each edge appears once as
+    /// `(u, v, weight)` with `u < v`, in ascending order by `(u, v)`.
+    /// The iterator includes any stored edges above the last scale.
+    pub fn source(
+        &self,
+    ) -> (
+        usize,
+        impl ExactSizeIterator<Item = (usize, usize, f64)> + '_,
+    ) {
+        let edges = self
+            .edges
+            .iter()
+            .map(|edge| (edge.u, edge.v, f64::from_bits(edge.value_bits)));
+        (self.vertex_count, edges)
+    }
+
+    /// Return the prime coefficient modulus.
+    pub fn modulus(&self) -> u32 {
+        self.modulus
+    }
+
+    /// Return the scale values in strictly increasing order.
+    pub fn scales(&self) -> impl ExactSizeIterator<Item = f64> + '_ {
+        self.scale_bits.iter().copied().map(f64::from_bits)
+    }
+
+    /// Return the minimum degrees in strictly decreasing order.
+    pub fn minimum_degrees(&self) -> &[usize] {
+        &self.minimum_degrees
+    }
+
+    /// Return the grades and ranks of the grid nodes.
+    pub fn nodes(&self) -> &[BipersistenceNode] {
+        &self.nodes
+    }
+
+    /// Return the horizontal and vertical cover maps.
+    pub fn cover_maps(&self) -> &[BipersistenceMap] {
+        &self.cover_maps
+    }
 }

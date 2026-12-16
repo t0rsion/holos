@@ -1,10 +1,7 @@
 use crate::distances::Distances;
 use crate::{Error, Result, SparseDistanceMatrix};
 
-use super::model::{
-    CollapseCertificate, CollapseCompleteness, CollapseObjective, CollapseStats, CollapseTimings,
-    CollapsedRips, RemovalStep,
-};
+use super::model::{CollapseCertificate, CollapseStats, CollapsedRips, RemovalStep};
 
 /// One edge of the thresholded input, held in schedule order. Removal
 /// clears `alive` and tombstones the two adjacency entries.
@@ -37,32 +34,7 @@ pub(super) struct Prepared {
     pub(super) run: Run,
 }
 
-/// Which execution produced a run.
-///
-/// It sets the certificate version and the adaptive stopping fields.
-#[derive(Clone, Copy)]
-pub(super) enum Execution {
-    /// The serial version 1 run: certificate version 1, and the physical
-    /// test sequence is the logical one.
-    Serial,
-    /// The ordered speculative version 1 run: certificate version 1, and
-    /// the execution counts its own logical trace, which the physical
-    /// count can exceed.
-    Ordered,
-    /// The version 2 rounds schedule: certificate version 2, and the
-    /// physical test sequence is the logical one.
-    Snapshot,
-    /// The adaptive version 3 schedule and its declared stopping state.
-    Adaptive {
-        objective: CollapseObjective,
-        completeness: CollapseCompleteness,
-        work_limit: Option<u64>,
-        work_used: u64,
-    },
-}
-
-/// Collect the thresholded input and index it. Every execution starts
-/// here, so they see the same edge order and the same terminal level.
+/// Collect the thresholded input and index it.
 pub(super) fn prepare<D: Distances>(dist: &D, threshold: Option<f64>) -> Result<Prepared> {
     validate_threshold(threshold)?;
     let n = dist.len();
@@ -118,21 +90,13 @@ pub(super) fn prepare<D: Distances>(dist: &D, threshold: Option<f64>) -> Result<
 /// kept, and this step adds the totals that follow from `steps`.
 pub(super) fn finish(
     run: Run,
-    execution: Execution,
     edges: &[EdgeRec],
     steps: Vec<RemovalStep>,
     mut stats: CollapseStats,
-    timings: CollapseTimings,
 ) -> Result<CollapsedRips> {
     let input_edges = edges.len();
     stats.removed_edges = steps.len();
     stats.output_edges = input_edges - steps.len();
-    if !matches!(execution, Execution::Ordered) {
-        // The serial and rounds executions test exactly the logical
-        // sequence, so the physical count is the logical count. The
-        // ordered execution counts its logical trace as it retires.
-        stats.logical_tests = stats.edge_tests;
-    }
 
     let survivors: Vec<(usize, usize, f64)> = edges
         .iter()
@@ -140,24 +104,8 @@ pub(super) fn finish(
         .map(|e| (e.u, e.v, e.value))
         .collect();
     let matrix = SparseDistanceMatrix::from_triplets(run.n, &survivors)?;
-    let (algorithm_version, objective, completeness, work_limit, work_used) = match execution {
-        Execution::Serial | Execution::Ordered => {
-            (1, None, CollapseCompleteness::CompleteFixedPoint, None, 0)
-        }
-        Execution::Snapshot => (2, None, CollapseCompleteness::CompleteFixedPoint, None, 0),
-        Execution::Adaptive {
-            objective,
-            completeness,
-            work_limit,
-            work_used,
-        } => (3, Some(objective), completeness, work_limit, work_used),
-    };
     let certificate = CollapseCertificate {
-        algorithm_version,
-        objective,
-        completeness,
-        work_limit,
-        work_used,
+        algorithm_version: 1,
         vertex_count: run.n,
         requested_threshold: run.threshold,
         terminal_level: run.terminal,
@@ -169,16 +117,7 @@ pub(super) fn finish(
         matrix,
         certificate,
         stats,
-        timings,
     })
-}
-
-/// A rayon pool with `threads` workers, owned by one call.
-pub(super) fn build_pool(threads: usize) -> Result<rayon::ThreadPool> {
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(threads)
-        .build()
-        .map_err(|e| Error::Io(format!("thread pool: {e}")))
 }
 
 /// Tombstone both adjacency entries of a removed edge. The entries stay in
